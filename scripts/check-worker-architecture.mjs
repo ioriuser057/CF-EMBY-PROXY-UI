@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { builtinModules } from "node:module";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parse } from "acorn";
@@ -25,6 +25,7 @@ const defaultModuleMaxLines = 1500;
 // line counts (tab to space indentation, trailing commas, wrapping), so the
 // budget leaves headroom over the pre-format 1500-line limit.
 const facadeRegionMaxLines = 1800;
+const facadeModuleMaxLines = 30500;
 const facadeSignatures = new Map([
   ["AdminConsoleFacade", ["request", "env", "ctx"]],
   ["NodeProxyFacade", ["request", "env", "ctx", "routeContext"]],
@@ -52,22 +53,46 @@ function normalizeName(name) {
 function getFacadeRegionSpans(source) {
   const lines = String(source || "").split(/\r?\n/);
   const spans = [];
-  let active = null;
+  const errors = [];
+  const stack = [];
   for (let index = 0; index < lines.length; index += 1) {
     const region = /^\/\/#region\s+(.+)$/.exec(lines[index]);
     if (region) {
-      active = { name: region[1].trim(), line: index + 1 };
+      const entry = { name: region[1].trim(), line: index + 1 };
+      if (stack.length > 0) {
+        errors.push({
+          code: "FACADE_REGION_NESTED",
+          line: entry.line,
+          message: `nested //#region ${entry.name} inside ${stack[stack.length - 1].name}`,
+        });
+      }
+      stack.push(entry);
       continue;
     }
-    if (!/^\/\/#endregion\b/.test(lines[index]) || !active) continue;
+    if (!/^\/\/#endregion\b/.test(lines[index])) continue;
+    const active = stack.pop();
+    if (!active) {
+      errors.push({
+        code: "FACADE_REGION_UNMATCHED_END",
+        line: index + 1,
+        message: "unmatched //#endregion marker",
+      });
+      continue;
+    }
     spans.push({
       name: active.name,
       line: active.line,
       lines: index + 1 - active.line + 1,
     });
-    active = null;
   }
-  return spans;
+  for (const unclosed of stack) {
+    errors.push({
+      code: "FACADE_REGION_UNCLOSED",
+      line: unclosed.line,
+      message: `unclosed //#region ${unclosed.name}`,
+    });
+  }
+  return { spans, errors };
 }
 
 function classify(name) {
@@ -252,10 +277,22 @@ function validateDependency(sourceName, targetName, node, errors) {
   const allowedProxyTargets = {
     http: new Set(["http"]),
     playback: new Set(["http", "playback"]),
+    "constants.js": new Set(),
+    routing: new Set(["constants.js", "routing"]),
+    transport: new Set(["constants.js", "routing", "transport"]),
+    "metadata-cache": new Set(["constants.js", "routing", "transport", "metadata-cache"]),
+  };
+  const allowedRuntimeDomainsByProxySlice = {
+    "constants.js": new Set(["config"]),
+    routing: new Set(["config", "nodes"]),
+    transport: new Set(["config", "nodes"]),
+    "metadata-cache": new Set(["nodes"]),
   };
   const allowedTarget =
     target.layer === "core" ||
-    (target.layer === "runtime" && allowedProxyTargets[sourceSlice]?.has(targetSlice));
+    (target.layer === "runtime" &&
+      (allowedProxyTargets[sourceSlice]?.has(targetSlice) ||
+        (!targetSlice && allowedRuntimeDomainsByProxySlice[sourceSlice]?.has(target.slice))));
   if (!allowedTarget) {
     errors.push(
       makeError(
@@ -303,7 +340,23 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
       );
     }
     if (production && name === facadeModuleName) {
-      const spans = getFacadeRegionSpans(source);
+      const { spans, errors: regionErrors } = getFacadeRegionSpans(source);
+      if (lineCount > facadeModuleMaxLines) {
+        errors.push(
+          makeError(
+            "FACADE_TOO_LARGE",
+            name,
+            `facade exceeds its ${facadeModuleMaxLines}-line ceiling; found ${lineCount}`,
+          ),
+        );
+      }
+      for (const regionError of regionErrors) {
+        errors.push(
+          makeError(regionError.code, name, regionError.message, {
+            loc: { start: { line: regionError.line, column: 0 } },
+          }),
+        );
+      }
       if (!spans.length) {
         errors.push(
           makeError("FACADE_REGIONS", name, "facade modules must declare bounded //#region blocks"),
@@ -330,6 +383,11 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
           name,
           `new production modules may not exceed ${defaultModuleMaxLines} lines; found ${lineCount}`,
         ),
+      );
+    }
+    if (production && name !== facadeModuleName && /\/\/\s*@ts-nocheck\b/.test(source)) {
+      errors.push(
+        makeError("TS_NOCHECK", name, "@ts-nocheck is only allowed in application-facades.js"),
       );
     }
     if (
@@ -486,6 +544,7 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
     );
     for (const node of imports) {
       importEdges += 1;
+      if (!("source" in node) || !node.source) continue;
       const specifier = String(node.source.value || "");
       if (
         nodeBuiltins.has(specifier) ||
@@ -524,7 +583,12 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
             ? node.specifiers.map((item) => ({
                 kind: item.type,
                 local: item.local?.name || "",
-                imported: item.type === "ImportSpecifier" ? item.imported.name : "",
+                imported:
+                  item.type === "ImportSpecifier"
+                    ? item.imported.type === "Identifier"
+                      ? item.imported.name
+                      : String(item.imported.value ?? "")
+                    : "",
               }))
             : [],
       });
@@ -637,8 +701,20 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
       if (!facadeNodes.has(facadeName))
         errors.push(makeError("MISSING_FACADE", facadeModuleName, `${facadeName} is missing`));
     }
-    const testingSource = fileSources.get(testingHooksName) || "";
-    const applicationCalls = (testingSource.match(/\bcreateWorkerApplication\s*\(/g) || []).length;
+    const testingAst = parsed.get(testingHooksName);
+    let applicationCalls = 0;
+    if (testingAst) {
+      walkSimple(testingAst, {
+        CallExpression(node) {
+          if (
+            node.callee?.type === "Identifier" &&
+            node.callee.name === "createWorkerApplication"
+          ) {
+            applicationCalls += 1;
+          }
+        },
+      });
+    }
     if (applicationCalls !== 1) {
       errors.push(
         makeError(
@@ -648,18 +724,6 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
         ),
       );
     }
-    for (const partition of ["kv", "d1", "cache", "fetch", "clock"]) {
-      if (!new RegExp(`\\b${partition}\\s*:`).test(testingSource)) {
-        errors.push(
-          makeError(
-            "TEST_PLATFORM",
-            testingHooksName,
-            `testPlatform is missing ${partition} partition`,
-          ),
-        );
-      }
-    }
-    const testingAst = parsed.get(testingHooksName);
     const createTestApplicationNode = testingAst?.body
       .map((statement) =>
         statement.type === "ExportNamedDeclaration" ? statement.declaration : statement,
@@ -669,6 +733,33 @@ function analyzeFiles(fileSources, { strictRepository = false } = {}) {
           statement?.type === "FunctionDeclaration" &&
           statement.id?.name === "createTestApplication",
       );
+    const platformPartitions = new Set();
+    if (createTestApplicationNode) {
+      walkSimple(createTestApplicationNode.body, {
+        VariableDeclarator(node) {
+          if (node.id?.type !== "Identifier" || node.id.name !== "testPlatform") return;
+          const platformObject = unwrapFrozenObject(node.init);
+          if (!platformObject) return;
+          for (const property of platformObject.properties) {
+            if (property.type === "Property" && !property.computed) {
+              platformPartitions.add(propertyName(property));
+            }
+          }
+        },
+      });
+    }
+    for (const partition of ["kv", "d1", "cache", "fetch", "clock"]) {
+      if (!platformPartitions.has(partition)) {
+        errors.push(
+          makeError(
+            "TEST_PLATFORM",
+            testingHooksName,
+            `testPlatform is missing ${partition} partition`,
+          ),
+        );
+      }
+    }
+    /** @type {string[] | null} */
     let returnedSurface = null;
     if (createTestApplicationNode) {
       walkSimple(createTestApplicationNode.body, {

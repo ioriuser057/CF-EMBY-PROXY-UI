@@ -6,6 +6,7 @@ import {
   fetchRequest,
   isolateState,
   logBindingStates,
+  resetExecutionBindingCacheStates,
   resetNodeBindingCacheStates,
   resetRuntimeBindingStates,
   runtimeState,
@@ -27,7 +28,9 @@ function createMutableTestPartition(kernel) {
 }
 
 export function createTestApplication() {
-  const facades = createWorkerApplication({ includeTestingSupport: true });
+  const facades = /** @type {Record<string, any>} */ (
+    createWorkerApplication({ includeTestingSupport: true })
+  );
   const { adminConsole, nodeProxy, scheduledMaintenance, workerHandler } = facades;
   const { cacheManager, kernel, logger, shellService } = facades.testingSupport;
   const proxyService = facades.testingSupport.proxyService;
@@ -63,6 +66,7 @@ export function createTestApplication() {
 
 export function resetIsolateState() {
   resetNodeBindingCacheStates();
+  resetExecutionBindingCacheStates();
   resetRuntimeBindingStates();
   logBindingStates.reset();
   for (const partition of [cacheState, runtimeState, databaseReadinessState]) {
@@ -76,11 +80,6 @@ export function resetIsolateState() {
   cacheState.NodesListCache = null;
   cacheState.NodesRevisionCache = null;
   cacheState.NodesIndexCache = null;
-  runtimeState.LogFlushPending = false;
-  runtimeState.LogFlushTask = null;
-  runtimeState.OpsStatusWriteChain = Promise.resolve();
-  runtimeState.NodeIndexMutationChain = Promise.resolve();
-  runtimeState.KvDataMutationChain = Promise.resolve();
-  runtimeState.KvTidyMutationChain = Promise.resolve();
+  runtimeState.LogFlushInFlightUntil = 0;
   return isolateState;
 }

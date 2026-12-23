@@ -17,6 +17,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs as parseCliArgs } from "node:util";
+import v8 from "node:v8";
+import vm from "node:vm";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(scriptDirectory, "..");
@@ -42,15 +45,22 @@ const NUMBER_COLUMNS = [
 ];
 
 function parseArgs(argv) {
-  const options = { ...DEFAULTS, baseline: "", json: false };
-  for (let index = 0; index < argv.length; index += 1) {
-    const flag = argv[index];
-    if (flag === "--json") options.json = true;
-    else if (flag === "--baseline") options.baseline = String(argv[(index += 1)] || "");
-    else if (flag === "--rounds") options.rounds = Math.max(1, Number(argv[(index += 1)]) || 1);
-    else throw new Error(`unknown argument: ${flag}`);
-  }
-  return options;
+  const { values } = parseCliArgs({
+    args: argv,
+    options: {
+      json: { type: "boolean", default: false },
+      baseline: { type: "string", default: "" },
+      rounds: { type: "string" },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  return {
+    ...DEFAULTS,
+    json: Boolean(values.json),
+    baseline: String(values.baseline || ""),
+    rounds: values.rounds !== undefined ? Math.max(1, Number(values.rounds) || 1) : DEFAULTS.rounds,
+  };
 }
 
 function hr() {
@@ -183,30 +193,60 @@ function measureHeaders(proxyService, config) {
   };
 }
 
+let cachedGc = null;
+
+function runGarbageCollection() {
+  if (typeof globalThis.gc === "function") {
+    globalThis.gc();
+    globalThis.gc();
+    return;
+  }
+  if (!cachedGc) {
+    v8.setFlagsFromString("--expose_gc");
+    cachedGc = vm.runInNewContext("gc");
+  }
+  // Two passes let V8 finalize external ArrayBuffer backing stores released by cancelled streams.
+  cachedGc();
+  cachedGc();
+}
+
+async function consumeResponseWithClone(config, cancelSecond) {
+  let sent = 0;
+  const response = new Response(
+    new ReadableStream({
+      pull(controller) {
+        // Allocate a fresh backing store per chunk so zero-copy tee() on Node 24 still measures 16 MiB.
+        controller.enqueue(new Uint8Array(config.pumpChunkBytes));
+        sent += 1;
+        if (sent === config.teeChunks) controller.close();
+      },
+    }),
+    { status: 200 },
+  );
+  const clone = response.clone();
+  const reader = response.body.getReader();
+  while (!(await reader.read()).done);
+  reader.releaseLock();
+  if (cancelSecond) {
+    await clone.body.cancel();
+    return null;
+  }
+  return clone;
+}
+
 async function measureTeeRetention(config) {
-  const chunk = new Uint8Array(config.pumpChunkBytes);
-  const bodyBytes = config.teeChunks * chunk.byteLength;
+  const bodyBytes = config.teeChunks * config.pumpChunkBytes;
   const retained = async (cancelSecond) => {
     await new Promise((resolve) => setTimeout(resolve, 20));
+    runGarbageCollection();
     const before = process.memoryUsage().arrayBuffers;
-    let sent = 0;
-    const response = new Response(
-      new ReadableStream({
-        pull(controller) {
-          controller.enqueue(chunk);
-          sent += 1;
-          if (sent === config.teeChunks) controller.close();
-        },
-      }),
-      { status: 200 },
-    );
-    const clone = response.clone();
-    const reader = response.body.getReader();
-    while (!(await reader.read()).done);
-    if (cancelSecond) await clone.body.cancel();
+    const clone = await consumeResponseWithClone(config, cancelSecond);
     await new Promise((resolve) => setTimeout(resolve, 20));
+    runGarbageCollection();
     const after = process.memoryUsage().arrayBuffers;
-    reader.releaseLock();
+    // Keep the unread branch strongly referenced past measurement so GC cannot collect it early.
+    if (!cancelSecond && (!clone || clone.body === null))
+      throw new Error("unexpected null clone body");
     return Math.max(0, after - before);
   };
   return {

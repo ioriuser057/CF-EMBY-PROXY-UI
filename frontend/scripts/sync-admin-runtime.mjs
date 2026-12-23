@@ -3,14 +3,18 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { parseArgs as parseCliArgs } from "node:util";
 
+import { transform as esbuildTransform } from "esbuild";
+
+import { APP_VERSION } from "../../worker/core/build-info.js";
 import {
   ADMIN_RUNTIME_ENHANCEMENT_SCRIPT,
   ADMIN_RUNTIME_ENHANCEMENT_STYLE,
 } from "./admin-runtime-enhancements.mjs";
 import { applyAdminTailwindPrecompile } from "./build-admin-tailwind.mjs";
 import { findAdminModuleScriptTags, inspectRuntimeAssets } from "./check-cdn-paths.mjs";
-import { APP_VERSION } from "../../worker/core/build-info.js";
+import { findHtmlElementBlocks, iterateHtmlElements } from "./shell-ast.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,7 +68,12 @@ function validateSourceTemplate(templateHtml = "") {
     throw new Error(`admin runtime template 缺少占位符：${missing.join(", ")}`);
   }
 
-  if (!/<script(?=[^>]*\bid="admin-bootstrap-loader")[^>]*>/i.test(source)) {
+  const elements = [...iterateHtmlElements(source)];
+  if (
+    !elements.some(
+      (tag) => tag.tagName === "script" && tag.attributes.get("id") === "admin-bootstrap-loader",
+    )
+  ) {
     throw new Error("admin runtime template 缺少 admin-bootstrap-loader 脚本");
   }
 
@@ -76,6 +85,45 @@ function validateSourceTemplate(templateHtml = "") {
   if (runtimeInspection.inlineDynamicImports.length) {
     throw new Error("admin runtime template 不得包含任何 inline 动态 import");
   }
+}
+
+async function minifyComposedShellHtml(html = "") {
+  const blocks = findHtmlElementBlocks(html, ["style", "script"]);
+
+  let output = "";
+  let cursor = 0;
+  for (const block of blocks) {
+    if (block.contentStart < cursor) continue;
+    const body = html.slice(block.contentStart, block.contentEnd);
+    output += html.slice(cursor, block.contentStart);
+    cursor = block.contentEnd;
+    if (block.tagName === "style") {
+      if (block.attributes.get("data-admin-tailwind") === "compiled") {
+        output += body;
+      } else {
+        output += (await esbuildTransform(body, { loader: "css", minify: true })).code.trim();
+      }
+      continue;
+    }
+    const scriptType = String(block.attributes.get("type") || "")
+      .trim()
+      .toLowerCase();
+    if (block.attributes.has("src") || scriptType === "application/json") {
+      output += body;
+      continue;
+    }
+    output += (
+      await esbuildTransform(body, {
+        loader: "js",
+        minify: true,
+        target: "es2022",
+        charset: "utf8",
+      })
+    ).code
+      .trim()
+      .replace(/<\/(script)/gi, "<\\/$1");
+  }
+  return output + html.slice(cursor);
 }
 
 async function materializeFrontendIndex(templateHtml = "") {
@@ -96,15 +144,31 @@ async function materializeFrontendIndex(templateHtml = "") {
     throw new Error(`frontend/index.html 仍残留占位符：${unresolvedTokens.join(", ")}`);
   }
 
-  if (
-    !/<script(?=[^>]*\bid="admin-bootstrap")(?=[^>]*\btype="application\/json")[^>]*>\s*\{[\s\S]*?\}\s*<\/script>/i.test(
-      output,
-    )
-  ) {
+  const outputElements = [...iterateHtmlElements(output)];
+  const bootstrapScript = outputElements.find(
+    (tag) =>
+      tag.tagName === "script" &&
+      tag.attributes.get("id") === "admin-bootstrap" &&
+      String(tag.attributes.get("type") || "")
+        .trim()
+        .toLowerCase() === "application/json",
+  );
+  let parsedBootstrap = null;
+  if (bootstrapScript) {
+    try {
+      parsedBootstrap = JSON.parse(bootstrapScript.content);
+    } catch {
+      parsedBootstrap = null;
+    }
+  }
+  if (!parsedBootstrap || typeof parsedBootstrap !== "object" || Array.isArray(parsedBootstrap)) {
     throw new Error("frontend/index.html 缺少可解析的 admin-bootstrap JSON 脚本");
   }
 
-  if (!output.includes(ADMIN_APP_ROOT_HTML)) {
+  if (
+    !outputElements.some((tag) => tag.attributes.get("id") === "app") ||
+    !output.includes(ADMIN_APP_ROOT_HTML)
+  ) {
     throw new Error("frontend/index.html 缺少 #app 根节点");
   }
 
@@ -113,10 +177,12 @@ async function materializeFrontendIndex(templateHtml = "") {
   // 组合后的壳（编译产物只替换主题块本身，不移动层叠位置）。
   const tailwind = await applyAdminTailwindPrecompile(composed);
   assertNoModuleScriptEntry(tailwind.html, "frontend/index.html");
+  const minifiedHtml = await minifyComposedShellHtml(tailwind.html);
+  assertNoModuleScriptEntry(minifiedHtml, "frontend/index.html");
   console.log(
     `[sync:admin-runtime] 预编译 Tailwind CSS ${Buffer.byteLength(tailwind.css, "utf8")} B（候选 ${tailwind.candidateCount} 个）`,
   );
-  return tailwind.html;
+  return minifiedHtml;
 }
 
 function replaceRequired(source, search, replacement, label) {
@@ -274,27 +340,82 @@ async function readText(filePath) {
 }
 
 async function main() {
+  const { values: flags } = parseCliArgs({
+    args: process.argv.slice(2),
+    options: {
+      check: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
   const sourceHtml = await readText(sourceHtmlPath);
+  const enhancementCssPath = path.resolve(repoRoot, "frontend/enhancements/admin-enhancements.css");
+  const enhancementJsPath = path.resolve(repoRoot, "frontend/enhancements/admin-enhancements.js");
+  const [enhancementCss, enhancementJs] = await Promise.all([
+    readText(enhancementCssPath),
+    readText(enhancementJsPath),
+  ]);
   const nextIndexHtml = await materializeFrontendIndex(sourceHtml);
   const metadata = {
     source: "frontend/admin-runtime.template.html",
-    enhancements: "frontend/scripts/admin-runtime-enhancements.mjs",
+    enhancements: [
+      "frontend/enhancements/admin-enhancements.css",
+      "frontend/enhancements/admin-enhancements.js",
+    ],
     target: "frontend/index.html",
     sourceSha256: sha256(sourceHtml),
     enhancementsSha256: sha256(
       `${ADMIN_RUNTIME_ENHANCEMENT_STYLE}${ADMIN_RUNTIME_ENHANCEMENT_SCRIPT}`,
     ),
+    enhancementsSourcesSha256: {
+      "frontend/enhancements/admin-enhancements.css": sha256(enhancementCss),
+      "frontend/enhancements/admin-enhancements.js": sha256(enhancementJs),
+    },
     targetSha256: sha256(nextIndexHtml),
     generatedAt: new Date().toISOString(),
   };
 
-  if (process.argv.includes("--check")) {
+  if (flags.check) {
     const currentHtml = await readText(targetHtmlPath).catch(() => "");
     if (currentHtml !== nextIndexHtml) {
       console.error(
         "[sync:admin-runtime] frontend/index.html 与模板及 runtime enhancements 不同步。",
       );
       process.exit(1);
+    }
+    const currentMetaRaw = await readText(targetMetaPath).catch(() => "");
+    if (currentMetaRaw) {
+      let currentMeta = null;
+      try {
+        currentMeta = JSON.parse(currentMetaRaw);
+      } catch {}
+      const expectedEnhancements = metadata.enhancements;
+      const actualEnhancements = Array.isArray(currentMeta?.enhancements)
+        ? currentMeta.enhancements
+        : [];
+      const enhancementsMatch =
+        actualEnhancements.length === expectedEnhancements.length &&
+        expectedEnhancements.every((entry, index) => actualEnhancements[index] === entry);
+      const sourceHashes = currentMeta?.enhancementsSourcesSha256;
+      const sourceHashesMatch =
+        sourceHashes &&
+        typeof sourceHashes === "object" &&
+        Object.keys(metadata.enhancementsSourcesSha256).every(
+          (key) => sourceHashes[key] === metadata.enhancementsSourcesSha256[key],
+        );
+      if (
+        !currentMeta ||
+        currentMeta.sourceSha256 !== metadata.sourceSha256 ||
+        currentMeta.enhancementsSha256 !== metadata.enhancementsSha256 ||
+        currentMeta.targetSha256 !== metadata.targetSha256 ||
+        !enhancementsMatch ||
+        !sourceHashesMatch
+      ) {
+        console.error(
+          "[sync:admin-runtime] frontend/.admin-runtime-sync.json 与当前模板或增强源码不同步，请重新运行 sync:admin-runtime。",
+        );
+        process.exit(1);
+      }
     }
     console.log(
       `[sync:admin-runtime] 已确认 frontend/index.html 同步完成 (${metadata.targetSha256})`,

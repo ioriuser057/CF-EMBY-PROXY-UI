@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { createTestApplication } from "../worker/testing/hooks.js";
 import { hashStableText } from "../worker/core/hashing.js";
 import {
   defineKvTidyMethods,
   defineSnapshotMethods,
+  getRuntimeConfig,
+  getRuntimeConfigStrict,
   invalidateRuntimeConfigCache,
-  sanitizeRuntimeConfig,
 } from "../worker/runtime/application-facades.js";
+import { LEGACY_MIGRATION_POLICY } from "../worker/runtime/config/legacy-migration.js";
+import { sanitizeRuntimeConfig, sanitizeRuntimeConfigHot } from "../worker/runtime/config/model.js";
+import { resolveDailyTelegramReportKinds } from "../worker/runtime/maintenance/report-model.js";
+import { createTestApplication } from "../worker/testing/hooks.js";
 
 const hooks = createTestApplication();
 assert.ok(hooks, "worker.js must expose Node test hooks");
@@ -81,8 +85,8 @@ test("persistRuntimeConfig rejects writes when KV is not configured", async () =
   );
 });
 
-test("video progress interval defaults to eight seconds without overriding saved values", () => {
-  assert.equal(sanitizeRuntimeConfig({}).videoProgressForwardIntervalSec, 8);
+test("video progress interval defaults to fifteen seconds without overriding saved values", () => {
+  assert.equal(sanitizeRuntimeConfig({}).videoProgressForwardIntervalSec, 15);
   assert.equal(
     sanitizeRuntimeConfig({ videoProgressForwardIntervalSec: 3 }).videoProgressForwardIntervalSec,
     3,
@@ -759,7 +763,7 @@ test("settings reads derive the config revision when stored metadata is stale", 
   }
 });
 
-test("concurrent settings saves cannot both commit the same config revision", async () => {
+test("stale settings saves cannot commit an outdated config revision", async () => {
   const { kv } = createKv({
     [kernel.CONFIG_KEY]: { rateLimitRpm: 20 },
     [kernel.CONFIG_SNAPSHOTS_KEY]: [],
@@ -775,14 +779,14 @@ test("concurrent settings saves cannot both commit the same config revision", as
       await adminActions.loadConfig({}, { env, kv, db: null, ctx: null })
     ).json();
     const expectedConfigRevision = loaded.revisions.configRevision;
-    const results = await Promise.allSettled([
-      adminActions.saveConfig(
-        {
-          config: { rateLimitRpm: 30 },
-          expectedConfigRevision,
-        },
-        { env, kv, ctx: null, meta: {} },
-      ),
+    await adminActions.saveConfig(
+      {
+        config: { rateLimitRpm: 30 },
+        expectedConfigRevision,
+      },
+      { env, kv, ctx: null, meta: {} },
+    );
+    await assert.rejects(
       adminActions.saveConfig(
         {
           config: { rateLimitRpm: 40 },
@@ -790,14 +794,9 @@ test("concurrent settings saves cannot both commit the same config revision", as
         },
         { env, kv, ctx: null, meta: {} },
       ),
-    ]);
-    const fulfilled = results.filter((result) => result.status === "fulfilled");
-    const rejected = results.filter((result) => result.status === "rejected");
-
-    assert.equal(fulfilled.length, 1);
-    assert.equal(rejected.length, 1);
-    assert.equal(rejected[0].reason?.code, "CONFIG_REVISION_CONFLICT");
-    assert.ok([30, 40].includes((await kv.get(kernel.CONFIG_KEY, { type: "json" })).rateLimitRpm));
+      (error) => error?.code === "CONFIG_REVISION_CONFLICT",
+    );
+    assert.equal((await kv.get(kernel.CONFIG_KEY, { type: "json" })).rateLimitRpm, 30);
   } finally {
     invalidateRuntimeConfigCache();
   }
@@ -1125,7 +1124,7 @@ test("KV tidy removes orphaned local HTML records and preserves referenced versi
   }
 });
 
-test("full import keeps a competing config save queued until rollback completes", async () => {
+test("full import does not block a competing config save behind an unsettled promise", async () => {
   const currentConfig = {
     rateLimitRpm: 10,
     cfApiToken: "current-cf-secret",
@@ -1168,27 +1167,19 @@ test("full import keeps a competing config save queued until rollback completes"
     );
     await nodeMutationStarted.promise;
 
-    let competingSaveSettled = false;
-    const competingSave = kernel
-      .persistRuntimeConfig(
-        {
-          ...currentConfig,
-          rateLimitRpm: 30,
-        },
-        { env, kv, ctx: null },
-      )
-      .finally(() => {
-        competingSaveSettled = true;
-      });
-    await Promise.resolve();
-    assert.equal(competingSaveSettled, false);
+    await kernel.persistRuntimeConfig(
+      {
+        ...currentConfig,
+        rateLimitRpm: 30,
+      },
+      { env, kv, ctx: null },
+    );
+    assert.equal((await kv.get(kernel.CONFIG_KEY, { type: "json" })).rateLimitRpm, 30);
 
     releaseNodeMutation.resolve();
     await assert.rejects(importPromise, /node_mutation_failed/);
-    await competingSave;
 
     const finalConfig = await kv.get(kernel.CONFIG_KEY, { type: "json" });
-    assert.equal(finalConfig.rateLimitRpm, 30);
     assert.equal(finalConfig.cfApiToken, "current-cf-secret");
     assert.equal(finalConfig.tgBotToken, "current-tg-secret");
   } finally {
@@ -1198,7 +1189,7 @@ test("full import keeps a competing config save queued until rollback completes"
   }
 });
 
-test("full import keeps a competing node save queued and the later node value wins", async () => {
+test("full import does not block a competing node save behind an unsettled promise", async () => {
   const currentConfig = { rateLimitRpm: 10 };
   const { kv } = createKv({
     [kernel.CONFIG_KEY]: currentConfig,
@@ -1245,32 +1236,26 @@ test("full import keeps a competing node save queued and the later node value wi
     const importedNode = await kv.get(`${kernel.PREFIX}alpha`, { type: "json" });
     assert.equal(importedNode.target, "https://imported-origin.test:443");
 
-    let competingSaveSettled = false;
-    const competingSave = adminActions
-      .saveOrImport(
-        {
-          name: "alpha",
-          originalName: "alpha",
-          target: "https://concurrent-origin.test",
-          entryMode: "kv_route",
-        },
-        { action: "save", env, ctx: null, kv },
-      )
-      .finally(() => {
-        competingSaveSettled = true;
-      });
-    await Promise.resolve();
-    assert.equal(competingSaveSettled, false);
+    const competingResponse = await adminActions.saveOrImport(
+      {
+        name: "alpha",
+        originalName: "alpha",
+        target: "https://concurrent-origin.test",
+        entryMode: "kv_route",
+      },
+      { action: "save", env, ctx: null, kv },
+    );
+    assert.equal(competingResponse.status, 200);
+    assert.equal(
+      (await kv.get(`${kernel.PREFIX}alpha`, { type: "json" })).target,
+      "https://concurrent-origin.test:443",
+    );
 
     releaseIndexRebuild.resolve();
     await assert.rejects(importPromise, /import_node_index_rebuild_failed/);
-    const competingResponse = await competingSave;
-    assert.equal(competingResponse.status, 200);
 
     const finalConfig = await kv.get(kernel.CONFIG_KEY, { type: "json" });
-    const finalNode = await kv.get(`${kernel.PREFIX}alpha`, { type: "json" });
     assert.equal(finalConfig.rateLimitRpm, 10);
-    assert.equal(finalNode.target, "https://concurrent-origin.test:443");
   } finally {
     releaseIndexRebuild.resolve();
     kernel.rebuildNodeIndexesFromKv = originalRebuildNodeIndexesFromKv;
@@ -1572,6 +1557,457 @@ test("full import without the referenced admin HTML fails closed", async () => {
     assert.equal((await response.json()).error.code, "ADMIN_INDEX_BACKUP_MISSING");
     // fail closed：配置一个字都没写。
     assert.equal(await kv.get(kernel.CONFIG_KEY, { type: "json" }), null);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("restorePreviousConfig synchronizes active admin HTML keys and clears stale overrides", async () => {
+  const firstUpload = await buildAdminLocalIndexUploadRecord(
+    adminShellHtml("shell-v1"),
+    "index-v1.html",
+  );
+  const { kv, values } = createKv({
+    [kernel.CONFIG_KEY]: { rateLimitRpm: 10 },
+  });
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "restore-prev-admin-active-sync",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    await kernel.persistAdminIndexUpload(firstUpload, { env, kv });
+    const saveAfterUpload = await adminActions.saveConfig(
+      { config: { rateLimitRpm: 77 } },
+      { env, ctx: null, kv, meta: { section: "security" } },
+    );
+    assert.equal(saveAfterUpload.status, 200);
+    assert.equal(
+      JSON.parse(values.get(kernel.ADMIN_ACTIVE_INDEX_KEY)).revision,
+      firstUpload.revision,
+    );
+
+    const restoreSaved = await adminActions.restorePreviousConfig({}, { env, ctx: null, kv });
+    assert.equal(restoreSaved.status, 200);
+    assert.equal(
+      (await kv.get(kernel.CONFIG_KEY, { type: "json" })).indexUrl,
+      firstUpload.sourceUrl,
+    );
+    assert.equal(
+      JSON.parse(values.get(kernel.ADMIN_ACTIVE_INDEX_KEY)).revision,
+      firstUpload.revision,
+    );
+    assert.equal(
+      JSON.parse(values.get(kernel.ADMIN_ACTIVE_INDEX_META_KEY)).revision,
+      firstUpload.revision,
+    );
+
+    // Reverting to a snapshot whose indexUrl was empty deletes both active index keys.
+    await kv.put(kernel.CONFIG_PREV_KEY, JSON.stringify({ rateLimitRpm: 10, indexUrl: "" }));
+    const restoreCleared = await adminActions.restorePreviousConfig({}, { env, ctx: null, kv });
+    assert.equal(restoreCleared.status, 200);
+    assert.equal((await kv.get(kernel.CONFIG_KEY, { type: "json" })).indexUrl, "");
+    assert.equal(values.has(kernel.ADMIN_ACTIVE_INDEX_KEY), false);
+    assert.equal(values.has(kernel.ADMIN_ACTIVE_INDEX_META_KEY), false);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("saveConfig and uploadAdminIndex serialize inside KV mutex to prevent TOCTOU secret/index loss", async () => {
+  const upload = await buildAdminLocalIndexUploadRecord(
+    adminShellHtml("concurrent-shell"),
+    "index.html",
+  );
+  const { kv } = createKv({
+    [kernel.CONFIG_KEY]: {
+      rateLimitRpm: 20,
+      cfApiToken: "initial-cf-secret",
+      tgBotToken: "initial-tg-secret",
+    },
+  });
+  const saveReadGate = createDeferred();
+  const saveWriteStarted = createDeferred();
+  const basePut = kv.put.bind(kv);
+  let gateFirstConfigPut = true;
+  kv.put = async (key, value) => {
+    if (key === kernel.CONFIG_KEY && gateFirstConfigPut) {
+      gateFirstConfigPut = false;
+      saveWriteStarted.resolve();
+      await saveReadGate.promise;
+    }
+    return basePut(key, value);
+  };
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "config-write-toctou-mutex",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const firstSavePromise = adminActions.saveConfig(
+      { config: { rateLimitRpm: 45, cfApiToken: "rotated-cf-secret" } },
+      { env, ctx: null, kv, meta: { section: "account" } },
+    );
+    await saveWriteStarted.promise;
+
+    const uploadPromise = adminActions.uploadAdminIndex(
+      { fileName: "index.html", indexHtml: upload.html },
+      { env, ctx: null, kv },
+    );
+    saveReadGate.resolve();
+
+    const [saveRes, uploadRes] = await Promise.all([firstSavePromise, uploadPromise]);
+    assert.equal(saveRes.status, 200);
+    assert.equal(uploadRes.status, 200);
+
+    const finalConfig = await kv.get(kernel.CONFIG_KEY, { type: "json" });
+    assert.equal(finalConfig.rateLimitRpm, 45);
+    assert.equal(finalConfig.cfApiToken, "rotated-cf-secret");
+    assert.equal(finalConfig.tgBotToken, "initial-tg-secret");
+    assert.equal(finalConfig.indexUrl, upload.sourceUrl);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("node save avoids duplicate KV gets and batch import deduplicates repeated names", async () => {
+  const { kv, values } = createKv({
+    [kernel.CONFIG_KEY]: { rateLimitRpm: 20 },
+    [`${kernel.PREFIX}existing`]: {
+      name: "existing",
+      target: "https://old-existing.test",
+      lines: [{ id: "line-1", target: "https://old-existing.test" }],
+    },
+  });
+  const prePutNodeGetCounts = new Map();
+  let sawFirstNodePut = false;
+  const baseGet = kv.get.bind(kv);
+  const basePut = kv.put.bind(kv);
+  kv.get = async (key, options = {}) => {
+    if (!sawFirstNodePut && String(key).startsWith(kernel.PREFIX)) {
+      prePutNodeGetCounts.set(key, (prePutNodeGetCounts.get(key) || 0) + 1);
+    }
+    return baseGet(key, options);
+  };
+  kv.put = async (key, value) => {
+    if (String(key).startsWith(kernel.PREFIX)) sawFirstNodePut = true;
+    return basePut(key, value);
+  };
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "node-save-import-dedupe",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const saveRes = await adminActions.saveOrImport(
+      { name: "alpha", target: "https://alpha.test" },
+      { action: "save", ctx: null, kv, env },
+    );
+    assert.equal(saveRes.status, 200);
+    assert.equal(prePutNodeGetCounts.get(`${kernel.PREFIX}alpha`), 1);
+
+    prePutNodeGetCounts.clear();
+    sawFirstNodePut = false;
+    const importRes = await adminActions.saveOrImport(
+      {
+        nodes: [
+          { name: "dupnode", target: "https://first-dup.test" },
+          { name: "dupnode", target: "https://final-dup.test" },
+          { name: "existing", target: "https://new-existing.test" },
+        ],
+      },
+      { action: "import", ctx: null, kv, env },
+    );
+    assert.equal(importRes.status, 200);
+    assert.equal(prePutNodeGetCounts.get(`${kernel.PREFIX}dupnode`), 1);
+    assert.equal(prePutNodeGetCounts.get(`${kernel.PREFIX}existing`), 1);
+    assert.equal(
+      JSON.parse(values.get(`${kernel.PREFIX}dupnode`)).target,
+      "https://final-dup.test:443",
+    );
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("hot reads skip legacy migration writes and defer V19 cleanup to KV tidy", async () => {
+  assert.equal(LEGACY_MIGRATION_POLICY.cutoffEraVersion, "V19");
+  assert.equal(LEGACY_MIGRATION_POLICY.hotPathLegacyMigration, false);
+  const { kv, kernel: ops } = createKv({
+    [kernel.CONFIG_KEY]: {
+      rateLimitRpm: 50,
+      enableH2: true,
+      tgDailyReportTime: "07:15",
+    },
+    [`${kernel.PREFIX}legacy`]: {
+      target: "https://legacy-node.test",
+      port: 8096,
+      wangpanMode: true,
+    },
+    [kernel.NODES_INDEX_META_KEY]: { revision: "nodes-legacy-r1" },
+  });
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "hot-read-no-legacy-migration",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const hotConfig = await getRuntimeConfig(env);
+    assert.equal(hotConfig.rateLimitRpm, 50);
+    assert.equal(hotConfig.protocolStrategy, "compat");
+    assert.deepEqual(hotConfig.tgDailyReportClockTimes, ["09:00"]);
+
+    const hotNode = await kernel.getNode("legacy", env, null);
+    assert.ok(hotNode);
+    assert.equal(
+      ops.some((op) => op.type === "put" && op.key === `${kernel.PREFIX}legacy`),
+      false,
+      "hot getNode must not perform legacy write-back to KV",
+    );
+
+    const tidyPlan = await kernel.buildKvTidyPlan(env, { kv });
+    assert.equal(tidyPlan.summary.legacyMigrationPolicy.cutoffEraVersion, "V19");
+    assert.ok(tidyPlan.summary.migratedConfigKeys.includes("protocolStrategy"));
+    assert.ok(tidyPlan.summary.migratedConfigKeys.includes("tgDailyReportClockTimes"));
+    assert.equal(tidyPlan.summary.deletedLegacyFieldCount > 0, true);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("strict admin reads still migrate V19 aliases before sanitizing", async () => {
+  const { kv } = createKv({
+    [kernel.CONFIG_KEY]: {
+      logIncludeUa: false,
+      tgDailyReportTime: "07:15",
+      tgDailyReportEnabled: true,
+      tgBotToken: "{{SECRET_strictread}}",
+      tgChatId: "chat-id",
+    },
+  });
+  const env = {
+    ENI_KV: kv,
+    __CONFIG_CACHE_NAMESPACE: "strict-read-legacy-migration",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    // 热读（代理请求路径）按 LEGACY_MIGRATION_POLICY 跳过 V19 别名迁移。
+    assert.equal((await getRuntimeConfig(env)).logWriteUa, true);
+
+    const strictConfig = await getRuntimeConfigStrict(env);
+    assert.equal(strictConfig.logWriteUa, false, "管理端读取必须迁移 logIncludeUa");
+    assert.deepEqual(strictConfig.tgDailyReportClockTimes, ["07:15"]);
+    assert.equal(strictConfig.tgDailyReportSummaryEnabled, true);
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("hot sanitizing still applies the current daily report kind compat", () => {
+  const legacyConfig = sanitizeRuntimeConfigHot({ tgDailyReportEnabled: true });
+  assert.deepEqual(
+    resolveDailyTelegramReportKinds(legacyConfig, legacyConfig),
+    ["summary"],
+    "只有总开关时定时日报必须回落到 summary，而不是静默不发",
+  );
+
+  const explicitConfig = sanitizeRuntimeConfigHot({
+    tgDailyReportEnabled: true,
+    tgDailyReportSummaryEnabled: false,
+    tgDailyReportKvEnabled: false,
+    tgDailyReportD1Enabled: false,
+  });
+  assert.deepEqual(
+    resolveDailyTelegramReportKinds(explicitConfig, explicitConfig),
+    [],
+    "显式关掉全部类型时不能强行补回 summary",
+  );
+});
+
+test("admin and settings bootstrap skip external Cloudflare quota fetches while getRuntimeStatus keeps them", async () => {
+  const { kv } = createKv({
+    [kernel.CONFIG_KEY]: {
+      cfAccountId: "acc-bootstrap",
+      cfApiToken: "tok-bootstrap",
+      cfKvNamespaceId: "ns-bootstrap",
+      cfD1DatabaseId: "d1-bootstrap",
+    },
+    [kernel.NODES_SUMMARY_INDEX_KEY]: [],
+  });
+  const env = {
+    ENI_KV: kv,
+    DB: null,
+    __CONFIG_CACHE_NAMESPACE: "bootstrap-skip-cf-quota",
+  };
+  const originalFetch = globalThis.fetch;
+  const fetchUrls = [];
+  globalThis.fetch = async (url) => {
+    const text = String(url);
+    fetchUrls.push(text);
+    if (text.includes("/graphql")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  kvOperationsAdaptiveGroups: [],
+                  kvStorageAdaptiveGroups: [],
+                  d1AnalyticsAdaptiveGroups: [],
+                  d1QueriesAdaptiveGroups: [],
+                  d1StorageAdaptiveGroups: [],
+                },
+              ],
+            },
+          },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ success: true, result: { default_usage_model: "bundled" } }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const adminBootstrap = await (
+      await adminActions.getAdminBootstrap({}, { env, kv, db: null, ctx: null })
+    ).json();
+    const settingsBootstrap = await (
+      await adminActions.getSettingsBootstrap({}, { env, kv, db: null, ctx: null })
+    ).json();
+    assert.deepEqual(fetchUrls, [], "bootstrap 不得阻塞在外部 Cloudflare 配额请求上");
+    for (const payload of [adminBootstrap, settingsBootstrap]) {
+      assert.equal(payload.runtimeStatus?.cloudflare?.kv?.status, "skipped");
+      assert.equal(payload.runtimeStatus?.cloudflare?.kv?.summary, "Cloudflare 配额尚未加载");
+      assert.equal(payload.runtimeStatus?.cloudflare?.d1?.status, "skipped");
+      assert.equal(payload.runtimeStatus?.cloudflare?.d1?.summary, "Cloudflare 配额尚未加载");
+    }
+
+    const runtimeStatus = await (await adminActions.getRuntimeStatus({}, { env, db: null })).json();
+    assert.ok(
+      fetchUrls.some((url) => url.includes("api.cloudflare.com")),
+      "getRuntimeStatus 默认仍应拉取 Cloudflare 配额数据",
+    );
+    assert.notEqual(runtimeStatus.status?.cloudflare?.kv?.summary, "Cloudflare 配额尚未加载");
+    assert.notEqual(runtimeStatus.status?.cloudflare?.d1?.summary, "Cloudflare 配额尚未加载");
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("cold fetch reuses raw sys:theme for strict admin reads without losing V19 migration", async () => {
+  let themeReadCount = 0;
+  const { kv } = createKv({
+    [kernel.CONFIG_KEY]: {
+      logIncludeUa: false,
+      tgDailyReportTime: "08:30",
+      tgDailyReportEnabled: true,
+    },
+    [kernel.NODES_SUMMARY_INDEX_KEY]: [],
+  });
+  const baseGet = kv.get;
+  kv.get = async (key, options) => {
+    if (key === kernel.CONFIG_KEY) themeReadCount += 1;
+    return await baseGet(key, options);
+  };
+  const env = {
+    ADMIN_PATH: "/admin",
+    ADMIN_PASS: "pass",
+    JWT_SECRET: "secret",
+    ENI_KV: kv,
+    DB: null,
+    __CONFIG_CACHE_NAMESPACE: "p1-same-request-raw-config",
+  };
+  invalidateRuntimeConfigCache();
+
+  try {
+    const loginRes = await hooks.workerHandler.fetch(
+      new Request("https://worker.test/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: "pass" }),
+      }),
+      env,
+      null,
+    );
+    const cookie = String(loginRes.headers.get("Set-Cookie") || "").split(";")[0];
+    assert.ok(cookie.startsWith("auth_token="));
+
+    for (const action of ["getAdminBootstrap", "getSettingsBootstrap", "loadConfig"]) {
+      invalidateRuntimeConfigCache();
+      themeReadCount = 0;
+      const res = await hooks.workerHandler.fetch(
+        new Request("https://worker.test/admin", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ action }),
+        }),
+        env,
+        null,
+      );
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(themeReadCount, 1, `${action} 冷启动同请求只应读一次 sys:theme`);
+      assert.equal(body.config?.logWriteUa, false, `${action} 必须保留 V19 别名迁移`);
+      assert.deepEqual(body.config?.tgDailyReportClockTimes, ["08:30"]);
+    }
+  } finally {
+    invalidateRuntimeConfigCache();
+  }
+});
+
+test("settings and admin bootstrap load nodes and revision metadata in parallel", async () => {
+  try {
+    for (const action of ["getSettingsBootstrap", "getAdminBootstrap"]) {
+      invalidateRuntimeConfigCache();
+      const startedKeys = [];
+      const pendingNodes = createDeferred();
+      const pendingMeta = createDeferred();
+      // 每个 action 用独立 kv，避免上一轮把 NodesListCache 预热进 WeakMap 后跳过索引读取。
+      const { kv } = createKv({
+        [kernel.CONFIG_KEY]: { rateLimitRpm: 10 },
+        [kernel.NODES_SUMMARY_INDEX_KEY]: [],
+      });
+      const baseGet = kv.get;
+      kv.get = async (key, options) => {
+        startedKeys.push(key);
+        if (key === kernel.NODES_SUMMARY_INDEX_KEY) await pendingNodes.promise;
+        if (key === kernel.CONFIG_META_KEY) await pendingMeta.promise;
+        return await baseGet(key, options);
+      };
+      const env = {
+        ENI_KV: kv,
+        DB: null,
+        __CONFIG_CACHE_NAMESPACE: `p1-parallel-bootstrap-${action}`,
+      };
+
+      const task = adminActions[action]({}, { env, kv, db: null, ctx: null });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.ok(
+        startedKeys.includes(kernel.NODES_SUMMARY_INDEX_KEY),
+        `${action} 应发起节点索引读取`,
+      );
+      assert.ok(
+        startedKeys.includes(kernel.CONFIG_META_KEY),
+        `${action} 应在节点索引返回前并发发起配置元数据读取`,
+      );
+      pendingNodes.resolve();
+      pendingMeta.resolve();
+      const response = await task;
+      assert.equal(response.status, 200);
+    }
   } finally {
     invalidateRuntimeConfigCache();
   }

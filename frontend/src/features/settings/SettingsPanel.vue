@@ -1,5 +1,4 @@
 <script setup>
-import { computed, onMounted, reactive, watch } from "vue";
 import {
   BellRing,
   Boxes,
@@ -12,6 +11,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
 } from "lucide-vue-next";
+import { computed, onMounted, reactive, watch } from "vue";
 
 import SectionCard from "@/components/SectionCard.vue";
 import { useUiPreferences } from "@/composables/useUiPreferences";
@@ -346,6 +346,10 @@ function createEmptyConfigBackupExportState() {
     lastExportedAt: "",
     note: "导出内容会包含完整 config 和 nodes，方便直接回滚或迁移到新环境。",
   };
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function resetConfigBackupPreview(nextState = {}) {
@@ -967,7 +971,7 @@ function createEmptyForm() {
     playbackInfoCacheEnabled: true,
     playbackInfoCacheTtlSec: "60",
     videoProgressForwardEnabled: true,
-    videoProgressForwardIntervalSec: "8",
+    videoProgressForwardIntervalSec: "15",
     directStaticAssets: false,
     directHlsDash: false,
     multiLinkCopyPanelEnabled: false,
@@ -1080,7 +1084,7 @@ function buildFormFromConfig(rawConfig = {}) {
     videoProgressForwardEnabled: currentConfig.videoProgressForwardEnabled !== false,
     videoProgressForwardIntervalSec: formatIntegerInput(
       currentConfig.videoProgressForwardIntervalSec,
-      8,
+      15,
     ),
     directStaticAssets: currentConfig.directStaticAssets === true,
     directHlsDash: currentConfig.directHlsDash === true,
@@ -1201,7 +1205,7 @@ function buildConfigPayload(currentConfig = {}, currentForm = {}) {
     videoProgressForwardIntervalSec: parseIntegerValue(
       currentForm.videoProgressForwardIntervalSec,
       fallbackConfig.videoProgressForwardIntervalSec,
-      8,
+      15,
     ),
     directStaticAssets: currentForm.directStaticAssets === true,
     directHlsDash: currentForm.directHlsDash === true,

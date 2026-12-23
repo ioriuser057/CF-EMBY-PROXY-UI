@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-V20.5-2563eb">
+  <img alt="version" src="https://img.shields.io/badge/version-V20.6-2563eb">
   <img alt="platform" src="https://img.shields.io/badge/platform-Cloudflare%20Workers-orange">
   <img alt="storage" src="https://img.shields.io/badge/storage-KV%20%2B%20D1-green">
   <img alt="ui" src="https://img.shields.io/badge/panel-SaaS%20UI-purple">
@@ -17,7 +17,7 @@ CF-EMBY-PROXY-UI 用一台 Cloudflare Worker 给多台 Emby / Jellyfin 服务器
 - 配置与节点存在 KV（`ENI_KV`），日志与统计存在 D1（`DB`，可选）
 - 大视频流尽量不经过 Worker 内存，交给 Cloudflare 数据面转发
 
-> 当前 **V20.5** 修复了 MediaStationGo 等兼容源站反代播放 404 的自回环问题：回源不再无条件注入 Worker 自身的 `X-Forwarded-Host` 与 `X-Forwarded-Proto`，防止源站在 `302` 跳转时拼出脱离节点前缀的 Worker 域名地址并导致自回环 404；同时在重定向跟随与直连探测路径补上自回环重映射兜底，并将 `/api/stream/{id}`（含 `/emby/api/stream/{id}`）纳入媒体主字节流与播放关键路径识别，支持直连分流与 `PlaybackInfo` 重写。逐条变更见 [CHANGELOG.md](./CHANGELOG.md)。
+> 当前 **V20.6** 加固了 Range 请求与 HLS/DASH 分片处理：跨源 `30x` 跳转跟随会剥离原源站 `If-Range` 并保留 `Range`（`playbackRelay` 首跳保留 `If-Range`）；`/hls*` 与 `/dash` 下的 `.mp4` / `.fmp4` / `.cmfv` / `.cmfa` 分片统一归类为 `segment`，`static=true` / `download=true` 判定改为大小写不敏感；CORS `Access-Control-Expose-Headers` 补充暴露 `Accept-Ranges` 与 `ETag`；无鉴权直连 Range 的 `HEAD` 探测剥离 `Range` / `If-Range`、仅负缓存 `200`/`204`/`206`、遵守 `Cache-Control` / `Expires` TTL 且不再做跨请求共享；二进制媒体 `Range` 请求强制 `Accept-Encoding: identity`。逐条变更见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ![CF-EMBY-PROXY-UI 管理后台截图](https://web.axuitomo.qzz.io/api/p/img/github/PixPin_2026-08-03_14-00-35.png?download=true&sign=TltPfTfUurzkQ5FsY4rpQ1Wd%2Bwu1Oji3rC%2FVo2NbV%2BM%3D%3A0)
 
@@ -84,18 +84,18 @@ CF-EMBY-PROXY-UI 用一台 Cloudflare Worker 给多台 Emby / Jellyfin 服务器
 
 ## 功能矩阵
 
-| 模块 | 说明 |
-|---|---|
-| 后台认证 | JWT 登录态；绑定 D1 时启用按 IP 的密码错误累计锁定 |
-| 节点管理 | 增删改查、导入导出、标签备注、4 并发 GET 健康探测、资源上限校验 |
-| 路由模式 | 透明反代、同源 30x 继续代理、源站直连节点 |
-| 主视频流 | 节点级 `mainVideoStreamMode`：直连 / 代理 / 跟随全局 |
-| 缓存 | 静态资源与字幕边缘缓存、视频透传、元数据轻量预热 |
-| 安全 | Geo 白名单/黑名单、IP 黑名单、单 IP 限速、真实客户端 IP 透传模式 |
+| 模块     | 说明                                                                      |
+| -------- | ------------------------------------------------------------------------- |
+| 后台认证 | JWT 登录态；绑定 D1 时启用按 IP 的密码错误累计锁定                        |
+| 节点管理 | 增删改查、导入导出、标签备注、4 并发 GET 健康探测、资源上限校验           |
+| 路由模式 | 透明反代、同源 30x 继续代理、源站直连节点                                 |
+| 主视频流 | 节点级 `mainVideoStreamMode`：直连 / 代理 / 跟随全局                      |
+| 缓存     | 静态资源与字幕边缘缓存、视频透传、元数据轻量预热                          |
+| 安全     | Geo 白名单/黑名单、IP 黑名单、单 IP 限速、真实客户端 IP 透传模式          |
 | 兼容补丁 | `Authorization` / `X-Emby-Authorization` / `X-MediaBrowser-Authorization` |
-| 协议优化 | `compat` / `balanced` / `aggressive` 档位、403 重试与协议回退 |
-| 日志监控 | D1 请求日志、签名预览与预算整理、Telegram 日报 |
-| 仪表盘 | Cloudflare GraphQL 聚合 + D1 本地兜底 |
+| 协议优化 | `compat` / `balanced` / `aggressive` 档位、403 重试与协议回退             |
+| 日志监控 | D1 请求日志、签名预览与预算整理、Telegram 日报                            |
+| 仪表盘   | Cloudflare GraphQL 聚合 + D1 本地兜底                                     |
 
 ## 快速开始
 
@@ -149,16 +149,16 @@ CF-EMBY-PROXY-UI 用一台 Cloudflare Worker 给多台 Emby / Jellyfin 服务器
 
 仓库分两层文档：本文件面向使用者，`docs/` 面向需要逐项配置或读实现的人。
 
-| 文档 | 内容 |
-|---|---|
-| [`docs/deploy.md`](./docs/deploy.md) | 环境变量与绑定、三种部署方式、Cron、自定义域、Cache Rules |
-| [`docs/panel.md`](./docs/panel.md) | 后台页面、DNS 双模式、设置项清单与上限、节点资源上限 |
+| 文档                                                   | 内容                                                      |
+| ------------------------------------------------------ | --------------------------------------------------------- |
+| [`docs/deploy.md`](./docs/deploy.md)                   | 环境变量与绑定、三种部署方式、Cron、自定义域、Cache Rules |
+| [`docs/panel.md`](./docs/panel.md)                     | 后台页面、DNS 双模式、设置项清单与上限、节点资源上限      |
 | [`docs/proxy-internals.md`](./docs/proxy-internals.md) | 请求转发、IP 隐藏边界、缓存与预热、认证头兼容、请求流程图 |
-| [`docs/storage.md`](./docs/storage.md) | KV 键位、管理 API 的 action、D1 表结构 |
-| [`docs/architecture.md`](./docs/architecture.md) | 源码分层、请求生命周期、管理端投递链、KV / D1 边界 |
-| [`docs/development.md`](./docs/development.md) | 源码与生成物关系、常用命令、测试门禁、发布顺序 |
-| [`docs/tech-stack.md`](./docs/tech-stack.md) | CDN pin、npm 依赖角色、更新决策表 |
-| [`CHANGELOG.md`](./CHANGELOG.md) | 逐版本变更记录 |
+| [`docs/storage.md`](./docs/storage.md)                 | KV 键位、管理 API 的 action、D1 表结构                    |
+| [`docs/architecture.md`](./docs/architecture.md)       | 源码分层、请求生命周期、管理端投递链、KV / D1 边界        |
+| [`docs/development.md`](./docs/development.md)         | 源码与生成物关系、常用命令、测试门禁、发布顺序            |
+| [`docs/tech-stack.md`](./docs/tech-stack.md)           | CDN pin、npm 依赖角色、更新决策表                         |
+| [`CHANGELOG.md`](./CHANGELOG.md)                       | 逐版本变更记录                                            |
 
 ## 常见问题
 

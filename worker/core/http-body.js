@@ -1,3 +1,5 @@
+const utf8Decoder = new TextDecoder();
+
 export function parseContentLengthHeader(value) {
   const raw = String(value || "").trim();
   if (!/^\d+$/.test(raw)) return null;
@@ -8,8 +10,8 @@ export function parseContentLengthHeader(value) {
 export function decodeBufferedBodyText(buffer) {
   if (buffer === null || buffer === undefined) return "";
   try {
-    if (buffer instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(buffer));
-    if (ArrayBuffer.isView(buffer)) return new TextDecoder().decode(buffer);
+    if (buffer instanceof ArrayBuffer) return utf8Decoder.decode(new Uint8Array(buffer));
+    if (ArrayBuffer.isView(buffer)) return utf8Decoder.decode(buffer);
     return String(buffer || "");
   } catch {
     return "";
@@ -83,8 +85,35 @@ export async function readResponseBytesWithLimit(response, maxBytes) {
 export async function readResponseTextWithLimit(response, maxBytes) {
   const result = await readResponseBytesWithLimit(response, maxBytes);
   return {
-    text: result.exceeded ? "" : new TextDecoder().decode(result.bodyBytes),
+    text: result.exceeded ? "" : utf8Decoder.decode(result.bodyBytes),
     bytes: result.bytes,
     exceeded: result.exceeded,
   };
+}
+
+export function normalizeCaseInsensitiveObject(input = {}) {
+  const normalized = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return normalized;
+  for (const [key, value] of Object.entries(input)) {
+    const normalizedKey = String(key || "")
+      .trim()
+      .toLowerCase();
+    if (!normalizedKey || normalized[normalizedKey] !== undefined) continue;
+    normalized[normalizedKey] = value;
+  }
+  return normalized;
+}
+
+export function getCaseInsensitivePayloadValue(payload = {}, names = []) {
+  const normalizedPayload = normalizeCaseInsensitiveObject(payload);
+  for (const name of Array.isArray(names) ? names : [names]) {
+    const key = String(name || "")
+      .trim()
+      .toLowerCase();
+    if (!key) continue;
+    const value = normalizedPayload[key];
+    if (value === undefined || value === null || value === "") continue;
+    return value;
+  }
+  return "";
 }
